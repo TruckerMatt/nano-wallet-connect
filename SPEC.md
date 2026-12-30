@@ -91,19 +91,23 @@ Encrypted response plaintext: `{ "resultType": "<name>", "result": { ... } }` or
 For `pay`, two errors do **not** mean that the payment failed:
 
 - `TIMEOUT` (raised by the client): no answer arrived. The payment may have been made.
-- `OUTCOME_UNKNOWN`: the wallet signed a block but could not learn whether the network has it.
+- `OUTCOME_UNKNOWN`: the wallet signed a block and does not know that the network has it. That includes blocks which nodes rejected, because a node can publish a block and deny it.
 
 After either one, never send a new payment. Repeat the same request with the same `idempotencyKey`: the wallet then returns the original receipt, re-broadcasts the identical block, or answers `OUTCOME_UNKNOWN` again. A client must therefore put a key on every `pay` and give it back to its caller with the error. A key belongs to one `to` and amount.
+
+A request `id` that the wallet has seen before (delivered twice, or replayed by the relay after a restart) is never answered with an error. The wallet repeats what it knows about the payment with that `idempotencyKey`, or stays silent. `REPLAY_DETECTED` only reports a request timestamp outside the allowed window. `REQUEST_EXPIRED` is likewise replaced by the outcome of an earlier attempt with the same key, if there was one.
+
+For `pay`, a client treats `REPLAY_DETECTED`, a response outside its own clock-skew window, and a malformed response as `OUTCOME_UNKNOWN`.
 
 ---
 
 ## 5. Security Requirements for Wallet Hosts
 1. **Per-connection keys & isolation:** Never share X25519 keys across apps.
 2. **Replay protection:** Enforce timestamp window (default ±120s) and persist seen `id` values across restarts.
-3. **Atomic budget reservation:** Serialize requests per connection and persist `"pending"` spend reservations *before* signing/broadcasting; commit on success. Release only when nothing was broadcast, or when every node that was tried rejected the block itself and none has it. Old block, fork, gap, a timeout or an HTTP error is not a rejection.
+3. **Atomic budget reservation:** Serialize requests per connection and persist `"pending"` spend reservations *before* signing/broadcasting; commit on success. Release only when no block was signed. Once a signed block was offered to any node, its amount counts like a payment made at that time, whatever nodes answer: it ages out of an hourly or daily budget and never out of a `total` one. Offering an old block again makes it count from then on. Only the wallet's owner may release it earlier, after a warning.
 4. **Frontier serialization:** Serialize concurrent Nano sends across all connections to avoid block-lattice forks.
 5. **Verified balance:** Derive the balance and representative only from the frontier block, after recomputing its hash and checking its account. A Nano block states the *remaining* balance, so signing on a balance that a node understated sends the difference away.
-6. **Resolvable payments:** Persist the signed block and its hash before broadcasting. Settle unknown outcomes by looking that hash up. Treat the block as dead only when another block of the account is confirmed with the same `previous`.
+6. **Resolvable payments:** Persist the signed block and its hash before broadcasting. Settle unknown outcomes by looking that hash up. A node's claim that another block was confirmed with the same `previous` may end the lookups, but does not free the amount. A new payment may be signed at the position of an unresolved one: only one of them can land, and both count. Before shutting down, finish and answer the payments under way.
 7. **One wallet per state:** Two hosts with the same connections both answer, and pay, each request. Lock the state against a second host, and apply every change to it as one locked read-modify-write.
 8. **Instant revocation:** Mark `revoked: true` atomically and unsubscribe from relay immediately.
 9. **Secret hygiene:** Never expose Nano seeds, private keys, or `walletPrivHex` in `get_info`, logs, or `toJSON()`.

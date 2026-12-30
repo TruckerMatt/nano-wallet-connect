@@ -60,15 +60,17 @@ NWC_URI="nwc-nano://..." node dist/cli.js balance
 NWC_URI="nwc-nano://..." node dist/cli.js pay --to nano_... --amount 0.005
 ```
 
-Requires Node.js 22.13 or newer (`node:sqlite` supplies the file locks).
+Requires Node.js 22.13 or newer 22.x, or 23.4 or newer (`node:sqlite` supplies the file locks).
 
 ## Running the wallet daemon
 
 - **One daemon per state file.** A second one refuses to start. Next to the state file you will see `<file>.lock` and `<file>.daemon.lock`; they stay there, are always empty, and must not be deleted while anything runs. Stop a v0.1.0 daemon before using this version on its file, because the old one ignores the locks. Keep the file on a local disk.
 - **New pairings and revocations** made with `pair` and `revoke` reach a running daemon within about a second.
 - **The state file is a secret.** With `walletPrivHex` anyone can compute the shared key of a pairing, and so forge payment requests within its limits. It is created with mode `0600`, which Windows ignores. On Windows keep it in your user profile, or restrict it yourself: `icacls wallet.nwc-state.json /inheritance:r /grant:r "%USERNAME%:F"`, and repeat that after changes, since each one replaces the file. Restricting its folder is easier.
-- **Payments with an unknown outcome** keep their part of the budget reserved. The daemon looks them up at start and every minute, and settles them once the network shows what happened. `list` shows them under `pendingPayments`. Those left by v0.1.0 carry no block hash and cannot be looked up: check the account's history, then free them with `release-pending --id <nwc_...> --reservation <res_...>`.
-- **What a dishonest node can still do:** refuse service, show wrong balances in `get_balance`, or publish a payment while claiming to have rejected it, which frees that amount in the budget. Use a node you trust, or your own.
+- **A signed payment always counts against the budget**, even if every node says that it rejected the block: whoever has a signed block can publish it later. `list` shows such payments under `pendingPayments`. `pending` ones are looked up at start and every minute; `rejected` ones, which a node called dead, only when the app asks again with the same `idempotencyKey`. Both age out of an hourly or daily budget like a payment that was made. **A `total` budget never gets the amount back by itself.**
+- **Freeing such an amount** is up to you: `release-pending --id <nwc_...> --reservation <res_...>` refuses, and tells you which block to look for in the account's history. If you are sure that the payment was not and will not be published, repeat it with `--force`. It is safe once a later block of yours is confirmed in its place on nodes you trust.
+- **What a dishonest node can still do:** refuse service, use up a budget without paying anyone, show wrong balances in `get_balance`, or claim that a payment was made when it was not. Use a node you trust, or your own.
+- **Upgrading from v0.1.0:** that version dropped an empty `allowedRecipients` list when saving, so a pairing created with one allows *any* recipient and still does after the upgrade. Revoke such pairings and pair again. The state file cannot be used with v0.1.0 again once it holds a `rejected` payment.
 
 ### Relay behind a reverse proxy
 
@@ -109,7 +111,7 @@ try {
 }
 ```
 
-A custom `NanoSigner` that implements `checkBlockStatus` must call `onSignedBlock` before it broadcasts.
+A custom `NanoSigner` that implements `checkBlockStatus` must call `onSignedBlock` before it broadcasts. One that does not must throw `AmbiguousBroadcastError` whenever a node may have received the block: any other error frees the amount.
 
 ## Development
 
