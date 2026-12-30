@@ -67,8 +67,9 @@ Requires Node.js 22.13 or newer 22.x, or 23.4 or newer (`node:sqlite` supplies t
 - **One daemon per state file.** A second one refuses to start. Next to the state file you will see `<file>.lock` and `<file>.daemon.lock`; they stay there, are always empty, and must not be deleted while anything runs. Stop a v0.1.0 daemon before using this version on its file, because the old one ignores the locks. Keep the file on a local disk.
 - **New pairings and revocations** made with `pair` and `revoke` reach a running daemon within about a second.
 - **The state file is a secret.** With `walletPrivHex` anyone can compute the shared key of a pairing, and so forge payment requests within its limits. It is created with mode `0600`, which Windows ignores. On Windows keep it in your user profile, or restrict it yourself: `icacls wallet.nwc-state.json /inheritance:r /grant:r "%USERNAME%:F"`, and repeat that after changes, since each one replaces the file. Restricting its folder is easier.
-- **A signed payment always counts against the budget**, even if every node says that it rejected the block: whoever has a signed block can publish it later. `list` shows such payments under `pendingPayments`. `pending` ones are looked up at start and every minute; `rejected` ones, which a node called dead, only when the app asks again with the same `idempotencyKey`. Both age out of an hourly or daily budget like a payment that was made. **A `total` budget never gets the amount back by itself.**
+- **A signed payment always counts against the budget**, even if every node says that it rejected the block: whoever has a signed block can publish it later. `list` shows such payments under `pendingPayments`. `pending` ones are looked up at start and every minute; `rejected` ones, which a node called dead, only when the app asks again with the same `idempotencyKey`. Both age out of an hourly or daily budget like a payment that was made. **A `total` budget never gets the amount back by itself.** It keeps up to 500 rejected payments until you release them; beyond that it refuses new payments.
 - **Freeing such an amount** is up to you: `release-pending --id <nwc_...> --reservation <res_...>` refuses, and tells you which block to look for in the account's history. If you are sure that the payment was not and will not be published, repeat it with `--force`. It is safe once a later block of yours is confirmed in its place on nodes you trust.
+- **One block is one payment.** The same amount to the same recipient, at the same place in your chain, is the same block, so the wallet never reports one block as two payments, whichever apps ask. If a new payment would get the block of an earlier one that is not settled, the wallet first offers that block to the network for the earlier payment and then signs the new one at the next place. If that fails, or a node does not know your latest block yet, the app gets `TRY_AGAIN` and nothing is sent or counted for its request. This only covers payments that this state file knows: do not use the same account in another wallet at the same time.
 - **What a dishonest node can still do:** refuse service, use up a budget without paying anyone, show wrong balances in `get_balance`, or claim that a payment was made when it was not. Use a node you trust, or your own.
 - **Upgrading from v0.1.0:** that version dropped an empty `allowedRecipients` list when saving, so a pairing created with one allows *any* recipient and still does after the upgrade. Revoke such pairings and pair again. The state file cannot be used with v0.1.0 again once it holds a `rejected` payment.
 
@@ -111,7 +112,9 @@ try {
 }
 ```
 
-A custom `NanoSigner` that implements `checkBlockStatus` must call `onSignedBlock` before it broadcasts. One that does not must throw `AmbiguousBroadcastError` whenever a node may have received the block: any other error frees the amount.
+`TRY_AGAIN` means that nothing was sent for this request. Repeat it with the same key a little later.
+
+A custom `NanoSigner` that implements `checkBlockStatus` must call `onSignedBlock` before it broadcasts. One that does not must throw `AmbiguousBroadcastError` whenever a node may have received the block: any other error frees the amount. `onSignedBlock` can throw because the block belongs to another payment: do not broadcast it, and let the error through.
 
 ## Development
 

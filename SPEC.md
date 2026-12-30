@@ -85,7 +85,7 @@ Encrypted response plaintext: `{ "resultType": "<name>", "result": { ... } }` or
 | `list_transactions` | `limit?` (1–100) | `transactions[]` (committed spends for this connection only) |
 
 ### Error Codes
-`UNAUTHORIZED`, `EXPIRED`, `REVOKED`, `RATE_LIMITED`, `POLICY_DENIED`, `QUOTA_EXCEEDED`, `RECIPIENT_NOT_ALLOWED`, `INSUFFICIENT_BALANCE`, `INVALID_PARAMS`, `REPLAY_DETECTED`, `REQUEST_EXPIRED`, `OUTCOME_UNKNOWN`, `INTERNAL_ERROR`, `TIMEOUT`.
+`UNAUTHORIZED`, `EXPIRED`, `REVOKED`, `RATE_LIMITED`, `POLICY_DENIED`, `QUOTA_EXCEEDED`, `RECIPIENT_NOT_ALLOWED`, `INSUFFICIENT_BALANCE`, `INVALID_PARAMS`, `REPLAY_DETECTED`, `REQUEST_EXPIRED`, `OUTCOME_UNKNOWN`, `TRY_AGAIN`, `INTERNAL_ERROR`, `TIMEOUT`.
 
 ### Unknown outcomes and idempotency keys
 For `pay`, two errors do **not** mean that the payment failed:
@@ -98,6 +98,10 @@ After either one, never send a new payment. Repeat the same request with the sam
 A request `id` that the wallet has seen before (delivered twice, or replayed by the relay after a restart) is never answered with an error. The wallet repeats what it knows about the payment with that `idempotencyKey`, or stays silent. `REPLAY_DETECTED` only reports a request timestamp outside the allowed window. `REQUEST_EXPIRED` is likewise replaced by the outcome of an earlier attempt with the same key, if there was one.
 
 For `pay`, a client treats `REPLAY_DETECTED`, a response outside its own clock-skew window, and a malformed response as `OUTCOME_UNKNOWN`.
+
+`TRY_AGAIN`: nothing was sent for this request, because its block would be the same as that of another payment: an earlier one is not settled, or the node is behind. Repeat the request later with the same `idempotencyKey`.
+
+A block hash belongs to exactly one payment. A wallet must never return the same `hash` as the receipt of two payments with different keys, or to two clients.
 
 ---
 
