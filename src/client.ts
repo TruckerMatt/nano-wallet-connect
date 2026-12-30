@@ -178,12 +178,18 @@ export class NwcClient {
 
     const pending = this.pending.get(env.id);
     if (!pending) return;
+    // An answer that cannot be used says nothing about whether a payment was made. Wallets up to
+    // v0.1.0 also answer REPLAY_DETECTED to a second delivery of a request that they did execute.
+    const fail = (code: NwcErrorCode, message: string, unusable = true) =>
+      pending.reject(
+        new NwcClientError(unusable && pending.method === "pay" ? "OUTCOME_UNKNOWN" : code, message)
+      );
 
     const now = this.nowSeconds();
     if (Math.abs(now - env.ts) > this.maxClockSkewSec) {
       this.pending.delete(env.id);
       clearTimeout(pending.timer);
-      pending.reject(new NwcClientError("REPLAY_DETECTED", "Response timestamp outside clock-skew window"));
+      fail("REPLAY_DETECTED", "Response timestamp outside clock-skew window");
       return;
     }
 
@@ -191,11 +197,11 @@ export class NwcClient {
     clearTimeout(pending.timer);
 
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-      pending.reject(new NwcClientError("INTERNAL_ERROR", "Malformed wallet response"));
+      fail("INTERNAL_ERROR", "Malformed wallet response");
       return;
     }
     if (payload.resultType !== undefined && payload.resultType !== pending.method) {
-      pending.reject(new NwcClientError("INTERNAL_ERROR", "Response resultType mismatch"));
+      fail("INTERNAL_ERROR", "Response resultType mismatch");
       return;
     }
     if (payload.error !== undefined) {
@@ -206,19 +212,15 @@ export class NwcClient {
         typeof (errObj as { code?: unknown }).code === "string" &&
         typeof (errObj as { message?: unknown }).message === "string"
       ) {
-        pending.reject(
-          new NwcClientError(
-            (errObj as { code: NwcErrorCode }).code,
-            (errObj as { message: string }).message
-          )
-        );
+        const { code, message } = errObj as { code: NwcErrorCode; message: string };
+        fail(code, message, code === "REPLAY_DETECTED");
       } else {
-        pending.reject(new NwcClientError("INTERNAL_ERROR", "Malformed wallet error object"));
+        fail("INTERNAL_ERROR", "Malformed wallet error object");
       }
       return;
     }
     if (!payload.result || typeof payload.result !== "object" || Array.isArray(payload.result)) {
-      pending.reject(new NwcClientError("INTERNAL_ERROR", "Malformed wallet result object"));
+      fail("INTERNAL_ERROR", "Malformed wallet result object");
       return;
     }
     pending.resolve(payload.result);
