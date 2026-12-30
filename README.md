@@ -14,17 +14,19 @@ See [SPEC.md](./SPEC.md) for the full v1 wire protocol specification.
   - Directional HKDF key separation & full AAD binding (`dir`, `from`, `to`, `id`, `ts`)
 - **Zero-Knowledge Relay (`nano-nwc relay`):**
   - Routes opaque ciphertext envelopes by `to` pubkey
-  - Non-destructive bounded TTL ring buffer (32 envelopes / 60s per key)
+  - Non-destructive bounded TTL ring buffer (16 envelopes / 60s per key); a flood displaces its own envelopes first
   - Per-socket rate limits, max payload cap, loopback `Host` DNS-rebinding guard
 - **Atomic Scoped Policy Engine (`NwcPolicyStore`):**
   - Per-tx cap (`maxPerTxRaw`), rolling budgets (`hour`, `day`, `week`, `month`, `total`)
   - Optional destination address allowlist (`allowedRecipients`)
   - Method allowlists (`get_info`, `get_balance`, `pay`, `make_invoice`, `list_transactions`)
-  - Atomic `pending` spend reservation persisted with `0600` + `fsyncSync` + rename *before* signing
+  - Atomic `pending` spend reservation persisted with `fsync` + rename *before* signing
   - Idempotency keys (`idempotencyKey`) & persisted replay protection (`seenIds`)
   - Instant revocation & expiry enforcement
+  - Every change is one read-modify-write under an operating-system file lock, so `pair` and `revoke` are safe while the daemon runs, and a crashed process never leaves the file locked
 - **Pluggable `NanoSigner` Interface:**
   - Ships with `NanoRpcSigner` (multi-RPC failover, local dev PoW, serialized send queue)
+  - Signs only on a balance taken from the hash-verified frontier block, never on what a node claims. Accounts whose newest block is a pre-2018 legacy block are refused
   - Ready for direct integration into **WebNano** (browser extension, PWA, Android APK)
 
 ## Quickstart (CLI)
@@ -58,6 +60,27 @@ NWC_URI="nwc-nano://..." node dist/cli.js balance
 NWC_URI="nwc-nano://..." node dist/cli.js pay --to nano_... --amount 0.005
 ```
 
+Requires Node.js 22.13 or newer (`node:sqlite` supplies the file locks).
+
+## Running the wallet daemon
+
+- **One daemon per state file.** A second one refuses to start. Next to the state file you will see `<file>.lock` and `<file>.daemon.lock`; they stay there, are always empty, and must not be deleted while anything runs. Stop a v0.1.0 daemon before using this version on its file, because the old one ignores the locks. Keep the file on a local disk.
+- **New pairings and revocations** made with `pair` and `revoke` reach a running daemon within about a second.
+- **The state file is a secret.** With `walletPrivHex` anyone can compute the shared key of a pairing, and so forge payment requests within its limits. It is created with mode `0600`, which Windows ignores. On Windows keep it in your user profile, or restrict it yourself: `icacls wallet.nwc-state.json /inheritance:r /grant:r "%USERNAME%:F"`, and repeat that after changes, since each one replaces the file. Restricting its folder is easier.
+- **Payments with an unknown outcome** keep their part of the budget reserved. The daemon looks them up at start and every minute, and settles them once the network shows what happened. `list` shows them under `pendingPayments`. Those left by v0.1.0 carry no block hash and cannot be looked up: check the account's history, then free them with `release-pending --id <nwc_...> --reservation <res_...>`.
+- **What a dishonest node can still do:** refuse service, show wrong balances in `get_balance`, or publish a payment while claiming to have rejected it, which frees that amount in the budget. Use a node you trust, or your own.
+
+### Relay behind a reverse proxy
+
+TLS has to end in a reverse proxy. Tell the relay about it, or it refuses the public host name and counts all clients as one:
+
+```bash
+node dist/cli.js relay --host 127.0.0.1 --port 4040 \
+  --allowed-host relay.example.com --trust-proxy
+```
+
+`--trust-proxy` believes the last address in `X-Forwarded-For`. Use it only if clients cannot reach the relay directly, and with exactly one proxy in front. `--max-connections`, `--max-connections-per-ip` and `--rate-limit` change the limits.
+
 ## SDK Usage
 
 ```ts
@@ -73,6 +96,20 @@ const receipt = await client.pay({
 console.log(receipt.hash);
 client.close();
 ```
+
+If `pay` fails with code `TIMEOUT` or `OUTCOME_UNKNOWN`, the payment may have been made. Retry only with the key from the error:
+
+```ts
+try {
+  await client.pay(order);
+} catch (err) {
+  if (err instanceof NwcClientError && (err.code === "TIMEOUT" || err.code === "OUTCOME_UNKNOWN")) {
+    await client.pay({ ...order, idempotencyKey: err.idempotencyKey });
+  } else throw err;
+}
+```
+
+A custom `NanoSigner` that implements `checkBlockStatus` must call `onSignedBlock` before it broadcasts.
 
 ## Development
 
