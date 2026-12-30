@@ -86,7 +86,8 @@ export class NwcPolicyError extends Error {
 
 /**
  * The same amount to the same recipient at the same chain position is the same block, so it can be
- * only one payment. `owner` is set while the payment that has it is not known to be made.
+ * only one payment. `owner` is set while the payment that has it is not known to be made: its block can
+ * then be handed over, see `recordPendingBlock`.
  */
 export class BlockTakenError extends NwcPolicyError {
   constructor(
@@ -866,33 +867,48 @@ export class NwcPolicyStore {
    * Stores the signed block of a reservation. Must succeed before the block is broadcast: it is what
    * makes an unknown outcome resolvable later. Throws when the connection was revoked meanwhile, and
    * a `BlockTakenError` when the block already belongs to another payment.
+   *
+   * With `takeOver` set to this very hash, a payment that is not known to be made gives the block up
+   * instead, in the same write: it is removed with its amount and key, and the block counts here.
+   * Returns the payments that did.
    */
   public recordPendingBlock(
     connectionId: string,
     reservationId: string,
     hash: string,
     previous: string,
-    block?: SignedStateBlock
-  ): void {
-    this.transact(() => {
+    block?: SignedStateBlock,
+    takeOver?: string
+  ): Array<{ connectionId: string; entry: ConnectionSpendEntry }> {
+    return this.transact(() => {
       const conn = this.connections.get(connectionId);
       if (!conn) throw new NwcPolicyError("UNAUTHORIZED", "Unknown connection");
       this.assertActiveAndAllowed(conn, "pay");
       const entry = conn.spends.find((s) => s.id === reservationId && s.status === "pending");
       if (!entry) throw new Error("Reservation no longer exists");
-      const owner = this.findBlockOwner(hash, connectionId, reservationId);
-      if (owner) {
-        throw new BlockTakenError(
-          hash.toUpperCase(),
-          owner.paid || !owner.entry
-            ? undefined
-            : { connectionId: owner.connectionId, entry: owner.entry }
-        );
+      const former: Array<{ connectionId: string; entry: ConnectionSpendEntry }> = [];
+      for (;;) {
+        const owner = this.findBlockOwner(hash, connectionId, reservationId);
+        if (!owner) break;
+        if (owner.paid || !owner.entry) throw new BlockTakenError(hash.toUpperCase());
+        const unpaid = { connectionId: owner.connectionId, entry: owner.entry };
+        if (takeOver?.toUpperCase() !== hash.toUpperCase()) {
+          throw new BlockTakenError(hash.toUpperCase(), unpaid);
+        }
+        this.removeSpend(this.connections.get(unpaid.connectionId)!, unpaid.entry.id);
+        former.push(unpaid);
       }
       entry.hash = hash.toUpperCase();
       entry.previous = previous.toUpperCase();
       if (block) entry.block = { ...block };
+      return former;
     });
+  }
+
+  private removeSpend(conn: ConnectionPolicy, entryId: string): void {
+    if (this.findFolded(conn, entryId)) {
+      delete conn.foldedIdempotency![entryId.slice(FOLDED_ID.length)];
+    } else conn.spends = conn.spends.filter((s) => s.id !== entryId);
   }
 
   /** Payments not known to be made that take up budget: pending ones, and rejected ones that still count. */
@@ -935,7 +951,7 @@ export class NwcPolicyStore {
   }
 
   /**
-   * Must succeed before the block of an earlier payment is offered to nodes again. That can publish
+   * Must succeed before a payment's block is offered to nodes again at its app's request. That can publish
    * it now, so from now on it counts from now, and has to fit into the budget as it is now.
    */
   public renewSpend(connectionId: string, reservationId: string): void {
@@ -968,7 +984,7 @@ export class NwcPolicyStore {
     return out;
   }
 
-  /** Returns false, and changes nothing, when the block is known to be another payment. */
+  /** Returns false, and changes nothing, when the block is another payment, or was handed over to one. */
   public commitSpend(connectionId: string, reservationId: string, hash: string): boolean {
     return this.transact(() => {
       const conn = this.connections.get(connectionId);
@@ -977,7 +993,7 @@ export class NwcPolicyStore {
       const folded = this.findFolded(conn, reservationId);
       if (folded) delete folded.rejected;
       const idx = conn.spends.findIndex((s) => s.id === reservationId);
-      if (idx < 0) return true;
+      if (idx < 0) return folded !== undefined || !this.findBlockOwner(hash, connectionId, reservationId);
 
       conn.spends[idx] = {
         ...conn.spends[idx],
@@ -1016,8 +1032,7 @@ export class NwcPolicyStore {
       const hash = entry?.hash ?? folded?.hash;
       if (!conn || !hash || entry?.status === "committed" || (folded && !folded.rejected)) return false;
       if (!this.isPaidByAnother(connectionId, entryId, hash)) return false;
-      if (folded) delete conn.foldedIdempotency![entryId.slice(FOLDED_ID.length)];
-      else conn.spends = conn.spends.filter((s) => s !== entry);
+      this.removeSpend(conn, entryId);
       return true;
     });
   }

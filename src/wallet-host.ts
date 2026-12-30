@@ -27,7 +27,6 @@ import {
   type NwcRequestPayload,
   type NwcResponsePayload,
   type PublicConnectionInfo,
-  type SignedStateBlock,
 } from "./types";
 
 const DEFAULT_POLL_MS = 1_000;
@@ -70,6 +69,9 @@ export interface CreateConnectionResult {
   pairingUri: string;
   qrSvg: string;
 }
+
+const STILL_UNKNOWN =
+  "The outcome of the payment with this idempotencyKey is still unknown; do not pay again";
 
 /**
  * Policy-enforcing Nano Wallet Connect host.
@@ -329,40 +331,6 @@ export class NwcWalletHost {
     return status === "rejected" || entry.status === "rejected" ? "rejected" : "stillPending";
   }
 
-  /**
-   * A new payment got the same block as an earlier one whose outcome is unknown. Offers that block to
-   * the network on behalf of the earlier one, whose money it is. Returns whether that one is now paid,
-   * so that the new one can be signed at the next position.
-   */
-  private async settleBlockOwner(
-    { hash, owner }: BlockTakenError,
-    block: SignedStateBlock | undefined
-  ): Promise<boolean> {
-    if (!owner || this.activeReservations.has(owner.entry.id)) return false;
-    const { connectionId, entry } = owner;
-    try {
-      const outcome = await this.settlePending(connectionId, entry);
-      if (outcome === "confirmed" || outcome === "released") return outcome === "confirmed";
-      if (!block || !this.signer.rebroadcast) return false;
-      this.policy.renewSpend(connectionId, entry.id);
-      if ((await this.signer.rebroadcast(block)) !== "confirmed") return false;
-      if (!this.policy.commitSpend(connectionId, entry.id, hash)) return false;
-      this.emit({
-        type: "payment_sent",
-        connectionId,
-        detail: `${rawToXno(entry.amountRaw)} XNO -> ${entry.to} (${hash}), confirmed late`,
-      });
-      return true;
-    } catch (err) {
-      this.emit({
-        type: "request_error",
-        connectionId,
-        detail: `${entry.id} (block ${hash}) stands in the way of an identical payment: ${err instanceof Error ? err.message : "not settled"}`,
-      });
-      return false;
-    }
-  }
-
   public revokeConnection(connectionId: string): PublicConnectionInfo | undefined {
     const conn = this.policy.revoke(connectionId);
     if (!conn) return undefined;
@@ -474,11 +442,12 @@ export class NwcWalletHost {
       } catch (err) {
         const isPolicy = err instanceof NwcPolicyError;
         const code: NwcErrorCode = isPolicy ? err.code : "INTERNAL_ERROR";
+        const block = err instanceof BlockTakenError ? ` (block ${err.hash})` : "";
         const clientMessage = isPolicy ? err.message : "Internal wallet error";
         this.emit({
           type: "request_error",
           connectionId: conn.connectionId,
-          detail: `${code}: ${err instanceof Error ? err.message : "Wallet error"}`,
+          detail: `${code}: ${err instanceof Error ? err.message : "Wallet error"}${block}`,
         });
         // "This request failed" would read as "you have not paid" if an earlier one may have paid.
         const known = code === "INVALID_PARAMS" ? undefined : this.earlierAttempt(conn, req);
@@ -600,6 +569,39 @@ export class NwcWalletHost {
     if (!committed) throw new BlockTakenError(hash);
   }
 
+  /** Keeps everything else away from a payment. Without this, its block could change hands meanwhile. */
+  private async whileActive<T>(entryId: string, run: () => Promise<T>): Promise<T> {
+    if (this.activeReservations.has(entryId)) {
+      throw new NwcPolicyError("OUTCOME_UNKNOWN", STILL_UNKNOWN);
+    }
+    this.activeReservations.add(entryId);
+    try {
+      return await run();
+    } finally {
+      this.activeReservations.delete(entryId);
+    }
+  }
+
+  /**
+   * The app asks again for a payment that is not known to be made: offers the network the same block.
+   * Returns true once it is made, and false if nothing was signed for it. Throws otherwise.
+   */
+  private async retryPayment(conn: ConnectionPolicy, prev: ConnectionSpendEntry): Promise<boolean> {
+    const settled = await this.settlePending(conn.connectionId, prev);
+    if (settled === "confirmed" || settled === "released") return settled === "confirmed";
+    let again = "unknown";
+    if (prev.block && this.signer.rebroadcast) {
+      this.policy.syncFromDisk();
+      this.policy.renewSpend(conn.connectionId, prev.id);
+      again = await this.signer.rebroadcast(prev.block);
+    }
+    if (again !== "confirmed" || !prev.hash) {
+      throw new NwcPolicyError("OUTCOME_UNKNOWN", STILL_UNKNOWN);
+    }
+    this.commitOrReport(conn.connectionId, prev.id, prev.hash);
+    return true;
+  }
+
   private async dispatchMethod(
     conn: ConnectionPolicy,
     req: NwcRequestPayload
@@ -666,30 +668,13 @@ export class NwcWalletHost {
                 "idempotencyKey already used with different payment parameters"
               );
             }
-            let paid = prev.status === "committed";
-            if (!paid) {
-              const settled = await this.settlePending(conn.connectionId, prev);
-              paid = settled === "confirmed";
-              if (settled === "stillPending" || settled === "rejected") {
-                // The client is asking for this payment again: offer the network the same block.
-                let again = "unknown";
-                if (prev.block && this.signer.rebroadcast) {
-                  this.policy.syncFromDisk();
-                  this.policy.renewSpend(conn.connectionId, prev.id);
-                  again = await this.signer.rebroadcast(prev.block);
-                }
-                if (again !== "confirmed" || !prev.hash) {
-                  throw new NwcPolicyError(
-                    "OUTCOME_UNKNOWN",
-                    "The outcome of the payment with this idempotencyKey is still unknown; do not pay again"
-                  );
-                }
-                this.commitOrReport(conn.connectionId, prev.id, prev.hash);
-                paid = true;
-              }
-            }
             // One for which nothing was ever signed is made anew below.
-            if (paid) return this.receipt(conn, prev);
+            if (
+              prev.status === "committed" ||
+              (await this.whileActive(prev.id, () => this.retryPayment(conn, prev)))
+            ) {
+              return this.receipt(conn, prev);
+            }
           }
         }
 
@@ -701,7 +686,8 @@ export class NwcWalletHost {
         });
         this.activeReservations.add(reservationId);
 
-        let taken: { error: BlockTakenError; block?: SignedStateBlock } | undefined;
+        let taken: BlockTakenError | undefined;
+        let takeOver: string | undefined;
         const send = () =>
           this.signer.send(
             { to: dest, amountRaw },
@@ -713,15 +699,23 @@ export class NwcWalletHost {
               },
               onSignedBlock: (hash, previous, block) => {
                 try {
-                  this.policy.recordPendingBlock(
+                  const former = this.policy.recordPendingBlock(
                     conn.connectionId,
                     reservationId,
                     hash,
                     previous,
-                    block
+                    block,
+                    takeOver
                   );
+                  for (const { connectionId, entry } of former) {
+                    this.emit({
+                      type: "request_error",
+                      connectionId,
+                      detail: `${entry.id} was not made: its block ${hash} now belongs to an identical payment of ${conn.connectionId}`,
+                    });
+                  }
                 } catch (error) {
-                  if (error instanceof BlockTakenError) taken = { error, block };
+                  if (error instanceof BlockTakenError) taken = error;
                   throw error;
                 }
               },
@@ -731,8 +725,15 @@ export class NwcWalletHost {
         let sent: { hash: string; amountRaw: string; amountXno: string; to: string };
         try {
           sent = await send().catch(async (err) => {
-            if (!taken || !(await this.settleBlockOwner(taken.error, taken.block))) throw err;
-            return await send();
+            const owner = taken?.owner;
+            if (!owner || this.activeReservations.has(owner.entry.id)) throw err;
+            return await this.whileActive(owner.entry.id, async () => {
+              // If the earlier payment was made after all, it keeps its block, and this one gets the
+              // next. Otherwise the block changes hands. Either way this request makes one payment.
+              await this.settlePending(owner.connectionId, owner.entry);
+              takeOver = taken?.hash;
+              return await send();
+            });
           });
         } catch (err) {
           // Frees it only if no block was signed. A signed block can be published by any node that

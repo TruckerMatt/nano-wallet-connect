@@ -1,5 +1,8 @@
 import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
 import { computeStateBlockHash } from "../src/blake2b";
@@ -52,6 +55,12 @@ async function setup(
     return client;
   };
   return { host, makeHost, policy, connect, id: paired.connection.connectionId };
+}
+
+function deferred() {
+  let resolve = () => {};
+  const promise = new Promise<void>((r) => (resolve = r));
+  return { promise, resolve };
 }
 
 const PAY = { to: RECIPIENT, amountXno: "0.01" };
@@ -473,10 +482,21 @@ describe("one block is one payment", () => {
   /** Orders A and B are identical. A's block gets lost, or lands without an answer. */
   async function twoOrders(apps: 1 | 2, lands: boolean) {
     const ledger = new Ledger(XNO);
-    const node = { fail: true };
+    const node: {
+      fail: boolean;
+      frontier?: string;
+      lostBlock?: Record<string, string>;
+      beforeBroadcast?: () => unknown;
+    } = { fail: true };
     const signer = rpcSigner(ledger, (body) => {
+      if (body.action === "process") {
+        node.beforeBroadcast?.();
+        node.beforeBroadcast = undefined;
+      }
+      if (node.frontier && body.action === "account_info") return { frontier: node.frontier };
       if (!node.fail) return undefined;
       if (body.action === "process") {
+        node.lostBlock ??= body.block;
         if (lands) ledger.process(body.block);
         return "timeout";
       }
@@ -489,46 +509,280 @@ describe("one block is one payment", () => {
     const appB = apps === 1 ? appA : ctx.connect(4000, other.pairingUri);
     expect((await failure(appA.pay({ ...PAY, idempotencyKey: "A" }))).code).toBe("OUTCOME_UNKNOWN");
     const lost = ctx.policy.listPendingSpends()[0].entry.hash!;
-    return { ...ctx, ledger, node, appA, appB, lost, otherId: other.connection.connectionId };
+    return { ...ctx, ledger, node, signer, appA, appB, lost, otherId: other.connection.connectionId };
   }
 
   for (const apps of [1, 2] as const) {
-    for (const lands of [false, true]) {
-      it(`gives two identical orders two blocks: ${apps} app(s), the first ${lands ? "landed" : "got lost"}`, async () => {
-        const { ledger, node, appA, appB, lost, policy } = await twoOrders(apps, lands);
-        node.fail = false;
-        const b = await appB.pay({ ...PAY, idempotencyKey: "B" });
-        const a = await appA.pay({ ...PAY, idempotencyKey: "A" });
-        expect(a.hash).toBe(lost);
-        expect(b.hash).not.toBe(lost);
-        expect(ledger.sends.map((s) => s.hash)).toEqual([a.hash, b.hash]);
-        const spent = policy.listPublic().map((c) => c.spentInWindowXno);
-        expect(spent).toEqual(apps === 1 ? ["0.02", "0"] : ["0.01", "0.01"]);
-      });
-    }
-
-    it(`pays neither twice nor falsely while the first order cannot be settled: ${apps} app(s)`, async () => {
-      const { ledger, node, appA, appB, lost, policy } = await twoOrders(apps, false);
-      const err = await failure(appB.pay({ ...PAY, idempotencyKey: "B" }));
-      expect(err.code).toBe("TRY_AGAIN");
-      expect(err.message).not.toContain(lost);
-      expect(policy.listUnsettledSpends()).toHaveLength(1);
+    it(`gives two identical orders two blocks when the first landed: ${apps} app(s)`, async () => {
+      const { ledger, node, appA, appB, lost, policy } = await twoOrders(apps, true);
       node.fail = false;
       const b = await appB.pay({ ...PAY, idempotencyKey: "B" });
       const a = await appA.pay({ ...PAY, idempotencyKey: "A" });
-      expect([a.hash, b.hash]).toEqual(ledger.sends.map((s) => s.hash));
+      expect(a.hash).toBe(lost);
+      expect(b.hash).not.toBe(lost);
+      expect(ledger.sends.map((s) => s.hash)).toEqual([a.hash, b.hash]);
+      const spent = policy.listPublic().map((c) => c.spentInWindowXno);
+      expect(spent).toEqual(apps === 1 ? ["0.02", "0"] : ["0.01", "0.01"]);
     });
+
+    it(`counts one block once while it cannot be published: ${apps} app(s)`, async () => {
+      const { ledger, node, appA, appB, lost, policy } = await twoOrders(apps, false);
+      const err = await failure(appB.pay({ ...PAY, idempotencyKey: "B" }));
+      expect(err.code).toBe("OUTCOME_UNKNOWN");
+      expect(err.message).not.toContain(lost);
+      expect(policy.listUnsettledSpends().map((u) => u.entry.idempotencyKey)).toEqual(["B"]);
+      node.fail = false;
+      const b = await appB.pay({ ...PAY, idempotencyKey: "B" });
+      const a = await appA.pay({ ...PAY, idempotencyKey: "A" });
+      expect([b.hash, a.hash]).toEqual(ledger.sends.map((s) => s.hash));
+    });
+
+    for (const [fault, reply] of [
+      ["got lost", "timeout"],
+      ["was refused for its work", { error: "Block work is less than threshold" }],
+      ["was refused as invalid", { error: "Bad signature" }],
+    ] as const) {
+      for (const hours of [0, 1, 72]) {
+        it(`one request makes one payment: ${apps} app(s), ${hours} h after a block ${fault}`, async () => {
+          const ledger = new Ledger(XNO);
+          let ahead = 0;
+          let fail = true;
+          const { host, connect, policy } = await setup(
+            rpcSigner(ledger, (body) => (fail && body.action === "process" ? reply : undefined)),
+            { maxClockSkewSec: 1e6 },
+            new NwcPolicyStore({ nowSeconds: () => Math.floor(Date.now() / 1000) + ahead })
+          );
+          const other = host.createConnection({ maxPerTxXno: "0.01", budgetXno: "0.03" });
+          host.start();
+          const appA = connect();
+          const appB = apps === 1 ? appA : connect(4000, other.pairingUri);
+          await failure(appA.pay({ ...PAY, idempotencyKey: "A" }));
+          const { hash } = policy.listUnsettledSpends()[0].entry;
+          fail = false;
+          ahead = hours * 3600;
+          const b = await appB.pay({ ...PAY, idempotencyKey: "B" });
+          expect(ledger.sends.map((s) => s.hash)).toEqual([hash]);
+          expect(b.hash).toBe(hash);
+          // Counted once, for the app whose payment it is.
+          const spent = policy.listPublic().map((p) => p.spentInWindowXno);
+          expect(spent).toEqual(apps === 1 ? ["0.01", "0"] : ["0", "0.01"]);
+          // The block was not A's payment, so if A still wants it, it gets one of its own.
+          const a = await appA.pay({ ...PAY, idempotencyKey: "A" });
+          expect(ledger.sends.map((s) => s.hash)).toEqual([hash, a.hash]);
+        });
+      }
+    }
   }
 
-  it("does not publish the block of a revoked app for another one", async () => {
-    const { ledger, node, appB, policy, id } = await twoOrders(2, false);
-    policy.revoke(id);
+  it("does not let a lost block bar later payments of a budget for only one", async () => {
+    const ledger = new Ledger(XNO);
+    let ahead = 0;
+    let fail = true;
+    const { host, connect } = await setup(
+      rpcSigner(ledger, (body) => (fail && body.action === "process" ? "timeout" : undefined)),
+      { maxClockSkewSec: 1e6 },
+      new NwcPolicyStore({ nowSeconds: () => Math.floor(Date.now() / 1000) + ahead })
+    );
+    const small = host.createConnection({ maxPerTxXno: "0.01", budgetXno: "0.015" });
+    host.start();
+    const client = connect(4000, small.pairingUri);
+    await failure(client.pay({ ...PAY, idempotencyKey: "day 0" }));
+    fail = false;
+    expect((await failure(client.pay({ ...PAY, idempotencyKey: "day 0b" }))).code).toBe("QUOTA_EXCEEDED");
+    for (const day of [2, 4]) {
+      ahead = day * 86_400;
+      await client.pay({ ...PAY, idempotencyKey: `day ${day}` });
+    }
+    expect(ledger.sends).toHaveLength(2);
+  });
+
+  it.each(["revoked", "expired"])("pays an order again after its first pairing was %s", async (how) => {
+    const ledger = new Ledger(XNO);
+    let ahead = 0;
+    let fail = true;
+    const { host, connect, policy } = await setup(
+      rpcSigner(ledger, (body) => (fail && body.action === "process" ? "timeout" : undefined)),
+      { maxClockSkewSec: 1e6 },
+      new NwcPolicyStore({ nowSeconds: () => Math.floor(Date.now() / 1000) + ahead })
+    );
+    const limits = { maxPerTxXno: "0.01", budgetXno: "0.03" };
+    const old = host.createConnection({ ...limits, ttlSeconds: 600 });
+    const fresh = host.createConnection(limits);
+    host.start();
+    await failure(connect(4000, old.pairingUri).pay({ ...PAY, idempotencyKey: "order" }));
+    if (how === "revoked") policy.revoke(old.connection.connectionId);
+    else ahead = 3600;
+    fail = false;
+    const { hash } = await connect(4000, fresh.pairingUri).pay({ ...PAY, idempotencyKey: "order" });
+    expect(ledger.sends.map((s) => s.hash)).toEqual([hash]);
+    expect(policy.get(old.connection.connectionId)!.spends).toEqual([]);
+  });
+
+  it("does not hand over a block that is on the chain when the node lags behind", async () => {
+    const { ledger, node, appA, appB, lost, policy } = await twoOrders(2, true);
     node.fail = false;
+    node.frontier = ledger.blocks.get(lost)!.previous;
     expect((await failure(appB.pay({ ...PAY, idempotencyKey: "B" }))).code).toBe("TRY_AGAIN");
-    expect(ledger.sends).toEqual([]);
-    // Another block at that position clears the way.
-    await appB.pay({ ...PAY, amountXno: "0.001" });
-    await appB.pay({ ...PAY, idempotencyKey: "B" });
+    expect(policy.listPublic().map((c) => c.spentInWindowXno)).toEqual(["0.01", "0"]);
+    node.frontier = undefined;
+    const b = await appB.pay({ ...PAY, idempotencyKey: "B" });
+    expect((await appA.pay({ ...PAY, idempotencyKey: "A" })).hash).toBe(lost);
+    expect(ledger.sends.map((s) => s.hash)).toEqual([lost, b.hash]);
+  });
+
+  it("does not free a payment that is just being prepared", async () => {
+    const ledger = new Ledger(XNO);
+    const signer = rpcSigner(ledger);
+    const gate = deferred();
+    const send = signer.send.bind(signer);
+    signer.send = async (...args) => {
+      await gate.promise;
+      return send(...args);
+    };
+    const { host, connect } = await setup(signer);
+    host.start();
+    const paid = connect().pay(PAY);
+    await sleep(50);
+    expect(await host.reconcilePendingSpends()).toMatchObject({ released: 0, stillPending: 1 });
+    gate.resolve();
+    const { hash } = await paid;
+    expect(ledger.sends.map((s) => s.hash)).toEqual([hash]);
+  });
+
+  it("does not hand a block over while its payment is being offered again", async () => {
+    const { ledger, node, appA, appB, lost, host, policy, signer } = await twoOrders(2, false);
+    node.fail = false;
+    const gate = deferred();
+    const rebroadcast = signer.rebroadcast.bind(signer);
+    signer.rebroadcast = async (b) => {
+      await gate.promise;
+      return rebroadcast(b);
+    };
+    const a = appA.pay({ ...PAY, idempotencyKey: "A" });
+    await sleep(50);
+    expect((await failure(appB.pay({ ...PAY, idempotencyKey: "B" }))).code).toBe("TRY_AGAIN");
+    expect((await host.reconcilePendingSpends()).stillPending).toBe(1);
+    gate.resolve();
+    expect((await a).hash).toBe(lost);
+    expect(ledger.sends).toHaveLength(1);
+    expect(policy.listPublic().map((c) => c.spentInWindowXno)).toEqual(["0.01", "0"]);
+  });
+
+  it("does not offer a block again for its first payment while it is handed over", async () => {
+    const { ledger, node, appA, appB, lost, signer } = await twoOrders(2, false);
+    node.fail = false;
+    const gate = deferred();
+    const check = signer.checkBlockStatus.bind(signer);
+    signer.checkBlockStatus = async (...args) => {
+      await gate.promise;
+      return check(...args);
+    };
+    const b = appB.pay({ ...PAY, idempotencyKey: "B" });
+    await sleep(50);
+    expect((await failure(appA.pay({ ...PAY, idempotencyKey: "A" }))).code).toBe("OUTCOME_UNKNOWN");
+    gate.resolve();
+    expect((await b).hash).toBe(lost);
+    expect((await appA.pay({ ...PAY, idempotencyKey: "A" })).hash).not.toBe(lost);
+    expect(ledger.sends).toHaveLength(2);
+  });
+
+  it("does not credit a block to its first payment when a lookup ends after the handover", async () => {
+    const { node, appB, lost, host, signer, policy } = await twoOrders(2, false);
+    node.fail = false;
+    const gate = deferred();
+    const check = signer.checkBlockStatus.bind(signer);
+    signer.checkBlockStatus = async (...args) => {
+      signer.checkBlockStatus = check;
+      await gate.promise;
+      return check(...args);
+    };
+    const lookup = host.reconcilePendingSpends();
+    expect((await appB.pay({ ...PAY, idempotencyKey: "B" })).hash).toBe(lost);
+    gate.resolve();
+    expect((await lookup).confirmed).toBe(0);
+    expect(policy.listPublic().map((c) => c.spentInWindowXno)).toEqual(["0", "0.01"]);
+  });
+
+  it("gives one receipt when the block turns out to be on chain during the handover", async () => {
+    const { ledger, node, appA, appB, lost } = await twoOrders(2, false);
+    node.fail = false;
+    // Whoever got the block earlier publishes it just before the wallet does.
+    node.beforeBroadcast = () => ledger.process(node.lostBlock!);
+    const b = await appB.pay({ ...PAY, idempotencyKey: "B" });
+    const a = await appA.pay({ ...PAY, idempotencyKey: "A" });
+    expect(b.hash).toBe(lost);
+    expect(ledger.sends.map((s) => s.hash)).toEqual([b.hash, a.hash]);
+  });
+
+  it.each(["before the handover", "before the broadcast", "after the broadcast"])(
+    "makes one payment per request after a crash %s",
+    async (when) => {
+      const dir = mkdtempSync(join(tmpdir(), "nwc-"));
+      cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+      const stateFile = join(dir, "state.json");
+      const ledger = new Ledger(XNO);
+      let lose = true;
+      let crash: { state: string; blocks: Array<Record<string, string>> } | undefined;
+      const snapshot = () => {
+        crash ??= { state: readFileSync(stateFile, "utf8"), blocks: [...ledger.blocks.values()] };
+      };
+      const first = await setup(
+        rpcSigner(ledger, (body) => {
+          if (lose) return body.action === "process" ? "timeout" : undefined;
+          if (when === "before the handover" && body.action === "work_generate") snapshot();
+          if (body.action !== "process") return undefined;
+          if (when === "before the broadcast") snapshot();
+          const reply = ledger.process(body.block);
+          snapshot();
+          return reply;
+        }),
+        {},
+        new NwcPolicyStore({ stateFile })
+      );
+      const other = first.host.createConnection({ maxPerTxXno: "0.01", budgetXno: "0.03" });
+      first.host.start();
+      await failure(first.connect().pay({ ...PAY, idempotencyKey: "A" }));
+      lose = false;
+      await first.connect(4000, other.pairingUri).pay({ ...PAY, idempotencyKey: "B" });
+      await first.host.close();
+
+      writeFileSync(stateFile, crash!.state);
+      const after = new Ledger(XNO);
+      for (const b of crash!.blocks) after.process(b);
+      const policy = new NwcPolicyStore({ stateFile });
+      const host = new NwcWalletHost({
+        signer: rpcSigner(after),
+        policyStore: policy,
+        defaultRelayUrl: other.connection.relayUrl,
+      });
+      cleanup.push(() => host.close());
+      host.start();
+      const b = await first.connect(4000, other.pairingUri).pay({ ...PAY, idempotencyKey: "B" });
+      const a = await first.connect().pay({ ...PAY, idempotencyKey: "A" });
+      expect(new Set([a.hash, b.hash])).toEqual(new Set(after.sends.map((s) => s.hash)));
+      expect(after.sends).toHaveLength(2);
+      expect(policy.listPublic().map((c) => c.spentInWindowXno)).toEqual(["0.01", "0.01"]);
+    }
+  );
+
+  it("names the block in the log when a node falsely said that it took it, and a different payment clears the way", async () => {
+    const ledger = new Ledger(XNO);
+    let lie = true;
+    const events: string[] = [];
+    const { host, connect } = await setup(
+      rpcSigner(ledger, (body) =>
+        lie && body.action === "process" ? { hash: computeStateBlockHash(body.block)! } : undefined
+      ),
+      { onEvent: (e) => void events.push(String(e.detail)) }
+    );
+    host.start();
+    const client = connect();
+    const { hash } = await client.pay(PAY);
+    lie = false;
+    expect((await failure(client.pay(PAY))).code).toBe("TRY_AGAIN");
+    expect(events.some((e) => e.startsWith("TRY_AGAIN") && e.includes(String(hash)))).toBe(true);
+    await client.pay({ ...PAY, amountXno: "0.001" });
+    await client.pay(PAY);
     expect(ledger.sends).toHaveLength(2);
   });
 

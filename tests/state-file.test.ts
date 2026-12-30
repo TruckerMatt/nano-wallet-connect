@@ -298,6 +298,27 @@ describe("state file shared by several processes", () => {
     expect(restarted.commitSpend(b, second, HASH)).toBe(false);
   });
 
+  it("hands a block over in one write, unless it is known to be paid", () => {
+    const store = new NwcPolicyStore({ stateFile });
+    const [a, b, c] = [0, 1, 2].map(() => pair(store).connectionId);
+    const [HASH, PREV] = ["A".repeat(64), "B".repeat(64)];
+    const reserve = (id: string) =>
+      store.reserveSpend(id, { to: RECIPIENT, amountRaw: 1n, idempotencyKey: "k" });
+    const take = (id: string, entry: string, takeOver: string) =>
+      store.recordPendingBlock(id, entry, HASH, PREV, BLOCK, takeOver);
+    const [first, second, third] = [reserve(a), reserve(b), reserve(c)];
+    store.recordPendingBlock(a, first, HASH, PREV, BLOCK);
+    expect(() => take(b, second, "C".repeat(64))).toThrow(/Nothing was sent/);
+    expect(take(b, second, HASH)).toMatchObject([{ connectionId: a, entry: { id: first } }]);
+    const restarted = new NwcPolicyStore({ stateFile });
+    expect(restarted.get(a)!.spends).toEqual([]);
+    expect(restarted.get(b)!.spends).toMatchObject([{ id: second, hash: HASH, block: BLOCK }]);
+    expect(store.commitSpend(a, first, HASH)).toBe(false);
+    expect(store.commitSpend(b, second, HASH)).toBe(true);
+    expect(() => take(c, third, HASH)).toThrow(/Nothing was sent/);
+    expect(store.get(b)!.spends).toHaveLength(1);
+  });
+
   it("does not record a block for a connection that was revoked meanwhile", () => {
     const store = new NwcPolicyStore();
     const { connectionId } = pair(store);
