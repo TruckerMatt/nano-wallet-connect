@@ -2,7 +2,7 @@ import { redactPairingUri } from "./crypto";
 import { NwcClient } from "./client";
 import { NanoRpcSigner } from "./nano-signer";
 import { NwcPolicyStore } from "./policy";
-import { createNwcRelay } from "./relay";
+import { createNwcRelay, type NwcRelayOptions } from "./relay";
 import {
   ALL_NWC_METHODS,
   BUDGET_PERIOD_SECONDS,
@@ -24,6 +24,8 @@ SUBCOMMANDS:
   wallet                         Start a policy-enforcing NWC wallet host daemon
   pair                           Create a scoped connection pairing URI (nwc-nano://)
   revoke --id <nwc_...>          Revoke an existing connection
+  release-pending --id <nwc_...> --reservation <res_...>
+                                 Free the budget held by a payment you checked was never made
   list                           List connections & remaining budgets (no secrets)
   info                           Client: call get_info using NWC_URI env var
   balance                        Client: call get_balance using NWC_URI env var
@@ -43,6 +45,12 @@ COMMON OPTIONS:
   --dev-pow                      Fallback to local dev PoW (for nano-devnet)
   --host <addr>                  Relay bind host (default: 127.0.0.1)
   --port <n>                     Relay bind port (default: 4040)
+  --trust-proxy                  Relay: count clients by the last X-Forwarded-For address; only
+                                 when the relay is reachable solely through your reverse proxy
+  --allowed-host <csv>           Relay: public host name(s) your reverse proxy passes on
+  --max-connections <n>          Relay: sockets in total (default: 256)
+  --max-connections-per-ip <n>   Relay: sockets per client address (default: 32)
+  --rate-limit <n>               Relay: messages per second per socket (default: 30)
   --name <label>                 Connection label
   --max-per-tx <xno>             Max XNO per transaction (default: 0.01)
   --budget <xno>                 Rolling budget cap in XNO (default: 0.1)
@@ -50,7 +58,7 @@ COMMON OPTIONS:
   --methods <csv>                Allowed methods (default: all)
   --allow <csv>                  Optional comma-separated recipient allowlist
   --ttl <seconds>                Optional connection lifetime in seconds
-  --idempotency-key <key>        Optional idempotency key for 'pay'
+  --idempotency-key <key>        Idempotency key for 'pay'; repeat it to retry safely
   -v, --version                  Show version
   -h, --help                     Show this help
 `);
@@ -70,6 +78,12 @@ function parseFlag(argv: string[], i: number): { key: string; val: string; nextI
     throw new Error(`Missing value for ${raw}`);
   }
   return { key: raw, val, nextIdx: i + 1 };
+}
+
+function positiveInt(flag: string, val: string): number {
+  const n = Number(val);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`${flag} must be a positive integer`);
+  return n;
 }
 
 function isLoopbackHost(host: string): boolean {
@@ -134,6 +148,8 @@ async function main() {
   let to: string | undefined;
   let amount: string | undefined;
   let idempotencyKey: string | undefined;
+  let reservationId: string | undefined;
+  const relayOptions: NwcRelayOptions = {};
 
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
@@ -143,6 +159,10 @@ async function main() {
     }
     if (arg === "--dev-pow") {
       devPow = true;
+      continue;
+    }
+    if (arg === "--trust-proxy") {
+      relayOptions.trustProxy = true;
       continue;
     }
     const { key, val, nextIdx } = parseFlag(argv, i);
@@ -222,6 +242,24 @@ async function main() {
         ttlSeconds = n;
         break;
       }
+      case "--allowed-host": {
+        const list = val.split(",").map((s) => s.trim()).filter(Boolean);
+        if (list.length === 0) throw new Error("--allowed-host must name at least one host");
+        relayOptions.allowedHosts = list;
+        break;
+      }
+      case "--max-connections":
+        relayOptions.maxConnections = positiveInt(key, val);
+        break;
+      case "--max-connections-per-ip":
+        relayOptions.maxConnectionsPerIp = positiveInt(key, val);
+        break;
+      case "--rate-limit":
+        relayOptions.rateLimitPerSec = positiveInt(key, val);
+        break;
+      case "--reservation":
+        reservationId = val;
+        break;
       case "--id":
         connId = val;
         break;
@@ -240,7 +278,7 @@ async function main() {
   }
 
   if (cmd === "relay") {
-    const relay = await createNwcRelay({ host, port });
+    const relay = await createNwcRelay({ ...relayOptions, host, port });
     console.log(`[nano-nwc relay] Listening on ${relay.url} (health: ${relay.httpUrl}/health)`);
     if (!isLoopbackHost(host)) {
       console.warn(
@@ -308,7 +346,28 @@ async function main() {
   if (cmd === "list") {
     if (!stateFile) throw new Error("--state-file is required for 'list'");
     const policy = new NwcPolicyStore({ stateFile });
-    console.log(JSON.stringify({ connections: policy.listPublic() }, null, 2));
+    const pendingPayments = policy.listPendingSpends().map(({ connectionId, entry }) => ({
+      connectionId,
+      reservation: entry.id,
+      to: entry.to,
+      amountRaw: entry.amountRaw,
+      ts: entry.ts,
+      ...(entry.hash ? { hash: entry.hash } : {}),
+    }));
+    console.log(JSON.stringify({ connections: policy.listPublic(), pendingPayments }, null, 2));
+    return;
+  }
+
+  if (cmd === "release-pending") {
+    if (!stateFile) throw new Error("--state-file is required for 'release-pending'");
+    if (!connId || !reservationId) {
+      throw new Error("--id and --reservation are required for 'release-pending' (see 'list')");
+    }
+    const policy = new NwcPolicyStore({ stateFile });
+    if (!policy.releaseSpend(connId, reservationId)) {
+      throw new Error(`No pending reservation ${reservationId} on ${connId}`);
+    }
+    console.log(JSON.stringify({ released: reservationId }));
     return;
   }
 

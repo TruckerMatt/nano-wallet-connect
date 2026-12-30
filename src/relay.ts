@@ -2,6 +2,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import WebSocket, { WebSocketServer } from "ws";
 import { isValidNwcEnvelope } from "./crypto";
+import { DEFAULT_HEARTBEAT_MS, startHeartbeat } from "./heartbeat";
 import { HEX_64_RE, type NwcEnvelope } from "./types";
 
 const DEFAULT_MAX_PAYLOAD_BYTES = 16 * 1024;
@@ -9,7 +10,7 @@ const DEFAULT_BUFFER_TTL_MS = 60_000;
 const DEFAULT_MAX_BUFFERED_PER_KEY = 16;
 const DEFAULT_MAX_BUFFERED_KEYS = 256;
 const DEFAULT_MAX_TOTAL_BUFFER_BYTES = 8 * 1024 * 1024;
-const DEFAULT_MAX_SUBS_PER_SOCKET = 256;
+const DEFAULT_MAX_SUBS_PER_SOCKET = 64;
 const DEFAULT_MAX_CONNECTIONS = 256;
 const DEFAULT_MAX_CONNECTIONS_PER_IP = 32;
 const DEFAULT_RATE_LIMIT_PER_SEC = 30;
@@ -28,10 +29,14 @@ export interface NwcRelayOptions {
   maxConnections?: number;
   maxConnectionsPerIp?: number;
   rateLimitPerSec?: number;
-  /** Trust X-Forwarded-For when running behind a reverse proxy (default false). */
+  /**
+   * Count connections by the last X-Forwarded-For address, the one the reverse proxy itself added.
+   * Enable only when clients cannot reach the relay except through that proxy (default false).
+   */
   trustProxy?: boolean;
-  /** Explicit Host allowlist when running behind a TLS reverse proxy. */
+  /** Public host names the reverse proxy passes on in the Host header. */
   allowedHosts?: string[];
+  heartbeatMs?: number;
   nowMs?: () => number;
 }
 
@@ -52,42 +57,29 @@ function isLoopbackHostname(hostname: string): boolean {
   return h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1";
 }
 
-function isValidHostHeader(
-  req: IncomingMessage,
-  allowedHosts?: Set<string>
-): boolean {
-  if (typeof req.headers.host !== "string" || !req.headers.host.trim()) {
-    return false;
-  }
+function requestHostname(req: IncomingMessage): string | null {
+  if (typeof req.headers.host !== "string" || !req.headers.host.trim()) return null;
   try {
-    const reqHostName = new URL(`http://${req.headers.host}`).hostname.toLowerCase();
-    if (allowedHosts && allowedHosts.size > 0) {
-      return allowedHosts.has(reqHostName) || isLoopbackHostname(reqHostName);
-    }
-    return isLoopbackHostname(reqHostName);
+    return new URL(`http://${req.headers.host}`).hostname.toLowerCase();
   } catch {
-    return false;
+    return null;
   }
 }
 
 function getClientIp(req: IncomingMessage, trustProxy: boolean): string {
   if (trustProxy) {
-    const xff = req.headers["x-forwarded-for"];
-    if (typeof xff === "string" && xff.trim()) {
-      const first = xff.split(",", 1)[0].trim();
-      if (first) return first.toLowerCase();
-    }
+    // Earlier entries come from the client and can be anything.
+    const last = String(req.headers["x-forwarded-for"] ?? "").split(",").pop()!.trim();
+    if (last) return last.toLowerCase();
   }
   return req.socket.remoteAddress ?? "unknown";
 }
 
-function isValidOriginHeaderForLoopback(req: IncomingMessage): boolean {
+function isLoopbackOrigin(req: IncomingMessage): boolean {
   const origin = req.headers.origin;
   if (origin === undefined) return true;
-  if (typeof origin !== "string" || !origin.trim()) return false;
   try {
-    const parsed = new URL(origin);
-    return isLoopbackHostname(parsed.hostname);
+    return isLoopbackHostname(new URL(origin).hostname);
   } catch {
     return false;
   }
@@ -103,12 +95,13 @@ interface BufferedEnvelope {
   dedupKey: string;
   approxBytes: number;
   expiresAtMs: number;
+  /** Address of the socket that sent it. */
+  source: string;
 }
 
 interface SocketState {
   ip: string;
   subs: Set<string>;
-  subActionsCount: number;
   replayedKeys: Set<string>;
   tokens: number;
   lastRefillMs: number;
@@ -134,11 +127,22 @@ export async function createNwcRelay(
   const maxConnectionsPerIp = options.maxConnectionsPerIp ?? DEFAULT_MAX_CONNECTIONS_PER_IP;
   const rateLimitPerSec = options.rateLimitPerSec ?? DEFAULT_RATE_LIMIT_PER_SEC;
   const trustProxy = options.trustProxy === true;
-  const allowedHosts = options.allowedHosts
-    ? new Set(options.allowedHosts.map((h) => h.trim().toLowerCase()).filter(Boolean))
-    : undefined;
+  const allowedHosts = new Set(
+    (options.allowedHosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean)
+  );
+  const heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
   const nowMs = options.nowMs ?? (() => Date.now());
   const boundToLoopback = isLoopbackHostname(host);
+  const checkHost = boundToLoopback || allowedHosts.size > 0;
+
+  /** Refuses DNS rebinding, and web pages reaching a local relay through its loopback name. */
+  const isAllowedRequest = (req: IncomingMessage, checkOrigin: boolean): boolean => {
+    if (!checkHost) return true;
+    const name = requestHostname(req);
+    if (name === null) return false;
+    if (allowedHosts.has(name)) return true;
+    return isLoopbackHostname(name) && (!checkOrigin || isLoopbackOrigin(req));
+  };
 
   const subscribersByPub = new Map<string, Set<WebSocket>>();
   const socketStates = new Map<WebSocket, SocketState>();
@@ -161,6 +165,39 @@ export async function createNwcRelay(
         buffersByPub.set(pub, fresh);
       }
     }
+  };
+
+  /**
+   * Makes room by dropping the oldest envelope of the address that holds the most, so that somebody
+   * flooding the relay (or one known key) pushes out their own envelopes and not other people's.
+   */
+  const evictOne = (incomingSource: string, onlyPub?: string) => {
+    const scope: Array<[string, BufferedEnvelope[]]> =
+      onlyPub === undefined
+        ? Array.from(buffersByPub.entries())
+        : [[onlyPub, buffersByPub.get(onlyPub) ?? []]];
+    const counts = new Map<string, number>();
+    for (const [, entries] of scope) {
+      for (const e of entries) counts.set(e.source, (counts.get(e.source) ?? 0) + 1);
+    }
+    let heaviest = incomingSource;
+    for (const [source, n] of counts) {
+      if (n > (counts.get(heaviest) ?? 0)) heaviest = source;
+    }
+    let victimPub: string | undefined;
+    let victim: BufferedEnvelope | undefined;
+    for (const [pub, entries] of scope) {
+      const oldest = entries.find((e) => e.source === heaviest);
+      if (oldest && (!victim || oldest.expiresAtMs < victim.expiresAtMs)) {
+        victim = oldest;
+        victimPub = pub;
+      }
+    }
+    if (!victim || victimPub === undefined) return;
+    const rest = buffersByPub.get(victimPub)!.filter((e) => e !== victim);
+    if (rest.length > 0) buffersByPub.set(victimPub, rest);
+    else buffersByPub.delete(victimPub);
+    totalBufferBytes = Math.max(0, totalBufferBytes - victim.approxBytes);
   };
 
   const cleanupTimer = setInterval(() => pruneBuffers(nowMs()), Math.min(30_000, bufferTtlMs));
@@ -218,7 +255,7 @@ export async function createNwcRelay(
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("Cache-Control", "no-store");
 
-    if (boundToLoopback && !isValidHostHeader(req, allowedHosts)) {
+    if (!isAllowedRequest(req, false)) {
       res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ error: "Invalid Host header (DNS rebinding protection)" }));
       return;
@@ -262,11 +299,7 @@ export async function createNwcRelay(
       socket.destroy();
       return;
     }
-    if (
-      boundToLoopback &&
-      (!isValidHostHeader(req, allowedHosts) ||
-        (!allowedHosts && !isValidOriginHeaderForLoopback(req)))
-    ) {
+    if (!isAllowedRequest(req, true)) {
       socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
@@ -289,12 +322,12 @@ export async function createNwcRelay(
     const state: SocketState = {
       ip,
       subs: new Set(),
-      subActionsCount: 0,
       replayedKeys: new Set(),
       tokens: rateLimitPerSec,
       lastRefillMs: nowMs(),
     };
     socketStates.set(ws, state);
+    startHeartbeat(ws, heartbeatMs);
 
     ws.on("message", (data, isBinary) => {
       if (isBinary) {
@@ -302,39 +335,25 @@ export async function createNwcRelay(
         return;
       }
       const now = nowMs();
+      if (!consumeToken(state, now)) {
+        sendJsonWs(ws, { type: "error", code: "RATE_LIMITED", message: "Rate limit exceeded" });
+        return;
+      }
 
       let msg: unknown;
       try {
         const text = typeof data === "string" ? data : data.toString("utf8");
         msg = JSON.parse(text);
       } catch {
-        if (!consumeToken(state, now)) {
-          sendJsonWs(ws, { type: "error", code: "RATE_LIMITED", message: "Rate limit exceeded" });
-          return;
-        }
         sendJsonWs(ws, { type: "error", code: "INVALID_JSON", message: "Invalid JSON payload" });
         return;
       }
       if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
-        if (!consumeToken(state, now)) {
-          sendJsonWs(ws, { type: "error", code: "RATE_LIMITED", message: "Rate limit exceeded" });
-          return;
-        }
         sendJsonWs(ws, { type: "error", code: "INVALID_MESSAGE", message: "Expected JSON object" });
         return;
       }
 
       const obj = msg as { action?: unknown; pub?: unknown; envelope?: unknown };
-      // Allow initial subscribe bursts up to maxSubsPerSocket so hosts with >30 pairings connect cleanly.
-      const isSubBurst =
-        (obj.action === "subscribe" || obj.action === "unsubscribe") &&
-        state.subActionsCount < maxSubsPerSocket * 2;
-      if (isSubBurst) {
-        state.subActionsCount += 1;
-      } else if (!consumeToken(state, now)) {
-        sendJsonWs(ws, { type: "error", code: "RATE_LIMITED", message: "Rate limit exceeded" });
-        return;
-      }
 
       if (obj.action === "ping") {
         sendJsonWs(ws, { type: "pong" });
@@ -435,40 +454,28 @@ export async function createNwcRelay(
         const approxBytes = Buffer.byteLength(JSON.stringify(env), "utf8");
 
         pruneBuffers(now);
-        // Enforce global byte cap by evicting oldest keys when needed.
-        while (totalBufferBytes + approxBytes > maxTotalBufferBytes && buffersByPub.size > 0) {
-          const oldestKey = buffersByPub.keys().next().value;
-          if (oldestKey === undefined) break;
-          const evicted = buffersByPub.get(oldestKey) ?? [];
-          for (const e of evicted) totalBufferBytes = Math.max(0, totalBufferBytes - e.approxBytes);
-          buffersByPub.delete(oldestKey);
-        }
-        if (!buffersByPub.has(env.to) && buffersByPub.size >= maxBufferedKeys) {
-          const oldestKey = buffersByPub.keys().next().value;
-          if (oldestKey !== undefined) {
-            const evicted = buffersByPub.get(oldestKey) ?? [];
-            for (const e of evicted) totalBufferBytes = Math.max(0, totalBufferBytes - e.approxBytes);
-            buffersByPub.delete(oldestKey);
+        const already = (buffersByPub.get(env.to) ?? []).some((e) => e.dedupKey === dedupKey);
+        if (!already && approxBytes <= maxTotalBufferBytes) {
+          while ((buffersByPub.get(env.to)?.length ?? 0) >= maxBufferedPerKey) {
+            evictOne(state.ip, env.to);
           }
-        }
-
-        if (totalBufferBytes + approxBytes <= maxTotalBufferBytes) {
-          const existing = buffersByPub.get(env.to) ?? [];
-          const already = existing.some((e) => e.dedupKey === dedupKey);
-          if (!already) {
-            existing.push({
-              envelope: env,
-              dedupKey,
-              approxBytes,
-              expiresAtMs: now + bufferTtlMs,
-            });
-            totalBufferBytes += approxBytes;
-            while (existing.length > maxBufferedPerKey) {
-              const dropped = existing.shift();
-              if (dropped) totalBufferBytes = Math.max(0, totalBufferBytes - dropped.approxBytes);
-            }
-            buffersByPub.set(env.to, existing);
+          while (
+            buffersByPub.size > 0 &&
+            (totalBufferBytes + approxBytes > maxTotalBufferBytes ||
+              (!buffersByPub.has(env.to) && buffersByPub.size >= maxBufferedKeys))
+          ) {
+            evictOne(state.ip);
           }
+          const entries = buffersByPub.get(env.to) ?? [];
+          entries.push({
+            envelope: env,
+            dedupKey,
+            approxBytes,
+            expiresAtMs: now + bufferTtlMs,
+            source: state.ip,
+          });
+          buffersByPub.set(env.to, entries);
+          totalBufferBytes += approxBytes;
         }
 
         const recipients = subscribersByPub.get(env.to);
