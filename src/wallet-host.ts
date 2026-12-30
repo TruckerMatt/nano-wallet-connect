@@ -1,5 +1,4 @@
 import { renderSVG } from "uqr";
-import WebSocket from "ws";
 import {
   assertValidRelayUrl,
   decryptEnvelope,
@@ -8,7 +7,9 @@ import {
   generateX25519KeyPair,
 } from "./crypto";
 import { AmbiguousBroadcastError } from "./nano-signer";
+import { DEFAULT_HEARTBEAT_MS } from "./heartbeat";
 import { NwcPolicyError, NwcPolicyStore } from "./policy";
+import { RelaySocket, SUBS_PER_SOCKET } from "./relay-socket";
 import {
   ALL_NWC_METHODS,
   isValidNanoAddress,
@@ -18,6 +19,7 @@ import {
   xnoToRaw,
   type BudgetPeriod,
   type ConnectionPolicy,
+  type ConnectionSpendEntry,
   type NanoSigner,
   type NwcEnvelope,
   type NwcErrorCode,
@@ -27,7 +29,8 @@ import {
   type PublicConnectionInfo,
 } from "./types";
 
-const MAX_WS_PAYLOAD_BYTES = 32 * 1024;
+const DEFAULT_POLL_MS = 1_000;
+const DEFAULT_RECONCILE_MS = 60_000;
 
 export interface NwcWalletHostOptions {
   signer: NanoSigner;
@@ -35,6 +38,12 @@ export interface NwcWalletHostOptions {
   defaultRelayUrl?: string;
   nowSeconds?: () => number;
   maxClockSkewSec?: number;
+  /** How often to look for pairings and revocations made by other processes (default 1000 ms). */
+  pollIntervalMs?: number;
+  /** How often to look up payments whose outcome is unknown (default 60000 ms). */
+  reconcileIntervalMs?: number;
+  /** WebSocket ping interval towards relays (default 30000 ms). */
+  heartbeatMs?: number;
   onEvent?: (event: {
     type: "connection_created" | "connection_revoked" | "payment_sent" | "request_error";
     connectionId: string;
@@ -59,12 +68,6 @@ export interface CreateConnectionResult {
   qrSvg: string;
 }
 
-interface RelaySocketSlot {
-  ws: WebSocket | null;
-  reconnectTimer: ReturnType<typeof setTimeout> | null;
-  reconnectDelay: number;
-}
-
 /**
  * Policy-enforcing Nano Wallet Connect host.
  * Accepts any `NanoSigner` (CLI `NanoRpcSigner` or WebNano's `WalletService` adapter).
@@ -76,7 +79,16 @@ export class NwcWalletHost {
   private readonly nowSeconds: () => number;
   private readonly maxClockSkewSec: number;
   private readonly onEvent?: NwcWalletHostOptions["onEvent"];
-  private readonly relays = new Map<string, RelaySocketSlot>();
+  private readonly pollIntervalMs: number;
+  private readonly reconcileIntervalMs: number;
+  private readonly heartbeatMs: number;
+  private readonly relays = new Map<string, RelaySocket[]>();
+  /** Reservations a payment is working on right now; reconciling leaves them alone. */
+  private readonly activeReservations = new Set<string>();
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private reconcileTimer: ReturnType<typeof setInterval> | null = null;
+  private reconciling = false;
+  private lastPollError = "";
   private readonly inFlight = new Set<Promise<void>>();
   private started = false;
   private closed = false;
@@ -89,18 +101,104 @@ export class NwcWalletHost {
     }
     this.nowSeconds = options.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
     this.maxClockSkewSec = options.maxClockSkewSec ?? 120;
+    this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_MS;
+    this.reconcileIntervalMs = options.reconcileIntervalMs ?? DEFAULT_RECONCILE_MS;
+    this.heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
     this.onEvent = options.onEvent;
   }
 
+  /** Throws when another daemon already serves this state file. */
   public start(): void {
-    if (this.closed) return;
+    if (this.closed || this.started) return;
+    this.policy.claimDaemon();
     this.started = true;
-    const active = this.policy.listActive();
-    const relayUrls = new Set<string>();
-    if (this.defaultRelayUrl) relayUrls.add(this.defaultRelayUrl);
-    for (const c of active) relayUrls.add(c.relayUrl);
-    for (const url of relayUrls) {
-      this.ensureRelayConnected(url);
+    this.policy.syncFromDisk();
+    this.syncRelays();
+    this.pollTimer = setInterval(() => this.poll(), this.pollIntervalMs);
+    this.reconcileTimer = setInterval(() => this.reconcileInBackground(), this.reconcileIntervalMs);
+    this.reconcileInBackground();
+  }
+
+  private emit(event: Parameters<NonNullable<NwcWalletHostOptions["onEvent"]>>[0]): void {
+    try {
+      this.onEvent?.(event);
+    } catch {
+      // An observer must not affect payments
+    }
+  }
+
+  private poll(): void {
+    try {
+      this.policy.syncFromDisk();
+      this.syncRelays();
+      this.lastPollError = "";
+    } catch (err) {
+      const detail = `state file: ${err instanceof Error ? err.message : "unreadable"}`;
+      if (detail === this.lastPollError) return;
+      this.lastPollError = detail;
+      this.emit({ type: "request_error", connectionId: "system", detail });
+    }
+  }
+
+  private track(task: Promise<unknown>): void {
+    const settled = task.then(
+      () => undefined,
+      () => undefined
+    );
+    this.inFlight.add(settled);
+    void settled.then(() => this.inFlight.delete(settled));
+  }
+
+  private reconcileInBackground(): void {
+    if (this.closed || this.reconciling || this.policy.listPendingSpends().length === 0) return;
+    this.reconciling = true;
+    this.track(
+      this.reconcilePendingSpends().finally(() => {
+        this.reconciling = false;
+      })
+    );
+  }
+
+  /** Makes the relay subscriptions match the active connections. */
+  private syncRelays(): void {
+    if (!this.started || this.closed) return;
+    const wanted = new Map<string, Set<string>>();
+    for (const c of this.policy.listActive()) {
+      let pubs = wanted.get(c.relayUrl);
+      if (!pubs) wanted.set(c.relayUrl, (pubs = new Set()));
+      pubs.add(c.walletPubHex);
+    }
+    for (const [url, sockets] of this.relays) {
+      const pubs = wanted.get(url);
+      for (const socket of sockets) {
+        for (const pub of socket.pubs()) {
+          if (pubs?.has(pub)) pubs.delete(pub);
+          else socket.unsubscribe(pub);
+        }
+      }
+    }
+    for (const [url, pubs] of wanted) {
+      let sockets = this.relays.get(url);
+      if (!sockets) this.relays.set(url, (sockets = []));
+      for (const pub of pubs) {
+        let socket = sockets.find((s) => s.size < SUBS_PER_SOCKET);
+        if (!socket) {
+          socket = new RelaySocket(
+            url,
+            this.heartbeatMs,
+            (envelope) => this.track(this.handleEnvelope(url, envelope)),
+            (detail) => this.emit({ type: "request_error", connectionId: "system", detail })
+          );
+          sockets.push(socket);
+        }
+        socket.subscribe(pub);
+      }
+    }
+    for (const [url, sockets] of this.relays) {
+      const used = sockets.filter((s) => s.size > 0);
+      for (const s of sockets) if (s.size === 0) s.close();
+      if (used.length > 0) this.relays.set(url, used);
+      else this.relays.delete(url);
     }
   }
 
@@ -143,10 +241,7 @@ export class NwcWalletHost {
       expiresAt,
     });
 
-    if (this.started && !this.closed) {
-      this.ensureRelayConnected(relayUrl);
-      this.sendSubscribe(relayUrl, conn.walletPubHex);
-    }
+    this.syncRelays();
 
     const pairingUri = formatPairingUri({
       walletPubHex: walletKeys.publicKeyHex,
@@ -162,11 +257,7 @@ export class NwcWalletHost {
       blackColor: "#0a0e14",
     });
 
-    try {
-      this.onEvent?.({ type: "connection_created", connectionId: conn.connectionId });
-    } catch {
-      // Never fail pairing due to observer callback
-    }
+    this.emit({ type: "connection_created", connectionId: conn.connectionId });
     return {
       connection: this.policy.toPublicConnection(conn),
       pairingUri,
@@ -174,76 +265,63 @@ export class NwcWalletHost {
     };
   }
 
+  /**
+   * Looks up every payment whose outcome is unknown and commits or releases its reservation.
+   * Runs on start and periodically; a reservation that cannot be settled stays reserved.
+   */
   public async reconcilePendingSpends(connectionId?: string): Promise<{
     confirmed: number;
     released: number;
     stillPending: number;
   }> {
-    if (!this.signer.checkBlockStatus) {
-      return {
-        confirmed: 0,
-        released: 0,
-        stillPending: this.policy.listPendingSpends(connectionId).length,
-      };
+    const counts = { confirmed: 0, released: 0, stillPending: 0 };
+    for (const { connectionId: id, entry } of this.policy.listPendingSpends(connectionId)) {
+      // Looked up again because a payment may have changed it while an earlier one was settled.
+      const current = this.policy.listPendingSpends(id).find((p) => p.entry.id === entry.id);
+      if (!current) continue;
+      const outcome = this.activeReservations.has(entry.id)
+        ? "stillPending"
+        : await this.settlePending(id, current.entry);
+      counts[outcome] += 1;
     }
-    let confirmed = 0;
-    let released = 0;
-    let stillPending = 0;
-    const pending = this.policy.listPendingSpends(connectionId);
-    for (const item of pending) {
-      if (!item.entry.hash) {
-        stillPending++;
-        continue;
-      }
-      const status = await this.signer.checkBlockStatus(item.entry.hash, item.entry.previous);
-      if (status === "confirmed") {
-        this.policy.commitSpend(item.connectionId, item.entry.id, item.entry.hash);
-        confirmed++;
-      } else if (status === "rejected") {
-        this.policy.releaseSpend(item.connectionId, item.entry.id);
-        released++;
-      } else {
-        stillPending++;
-      }
+    return counts;
+  }
+
+  private async settlePending(
+    connectionId: string,
+    entry: ConnectionSpendEntry
+  ): Promise<"confirmed" | "released" | "stillPending"> {
+    if (!this.signer.checkBlockStatus) return "stillPending";
+    if (!entry.hash) {
+      // The hash is stored before broadcasting, so without one nothing was sent. Reservations from
+      // versions that did not do that carry no such proof and stay reserved.
+      if (!entry.hashBeforeBroadcast) return "stillPending";
+      return this.policy.releaseSpend(connectionId, entry.id, { onlyIfNeverBroadcast: true })
+        ? "released"
+        : "stillPending";
     }
-    return { confirmed, released, stillPending };
+    const status = await this.signer.checkBlockStatus(entry.hash, entry.previous);
+    if (status === "confirmed") {
+      this.policy.commitSpend(connectionId, entry.id, entry.hash);
+      this.emit({
+        type: "payment_sent",
+        connectionId,
+        detail: `${rawToXno(entry.amountRaw)} XNO -> ${entry.to} (${entry.hash}), confirmed late`,
+      });
+      return "confirmed";
+    }
+    if (status === "rejected") {
+      this.policy.releaseSpend(connectionId, entry.id);
+      return "released";
+    }
+    return "stillPending";
   }
 
   public revokeConnection(connectionId: string): PublicConnectionInfo | undefined {
     const conn = this.policy.revoke(connectionId);
     if (!conn) return undefined;
-    const slot = this.relays.get(conn.relayUrl);
-    if (slot?.ws && slot.ws.readyState === WebSocket.OPEN) {
-      try {
-        slot.ws.send(JSON.stringify({ action: "unsubscribe", pub: conn.walletPubHex }));
-      } catch {
-        // Ignore
-      }
-    }
-    // Close relay socket if no active connections remain for it (and not default relay).
-    const stillActiveOnRelay = this.policy
-      .listActive()
-      .some((c) => c.relayUrl === conn.relayUrl);
-    if (!stillActiveOnRelay && conn.relayUrl !== this.defaultRelayUrl && slot) {
-      if (slot.reconnectTimer) {
-        clearTimeout(slot.reconnectTimer);
-        slot.reconnectTimer = null;
-      }
-      if (slot.ws) {
-        try {
-          slot.ws.close();
-        } catch {
-          // Ignore
-        }
-        slot.ws = null;
-      }
-      this.relays.delete(conn.relayUrl);
-    }
-    try {
-      this.onEvent?.({ type: "connection_revoked", connectionId: conn.connectionId });
-    } catch {
-      // Ignore observer error
-    }
+    this.syncRelays();
+    this.emit({ type: "connection_revoked", connectionId: conn.connectionId });
     return this.policy.toPublicConnection(conn);
   }
 
@@ -251,118 +329,27 @@ export class NwcWalletHost {
     return this.policy.listPublic();
   }
 
-  private getOrCreateSlot(relayUrl: string): RelaySocketSlot {
-    let slot = this.relays.get(relayUrl);
-    if (!slot) {
-      slot = { ws: null, reconnectTimer: null, reconnectDelay: 1000 };
-      this.relays.set(relayUrl, slot);
-    }
-    return slot;
-  }
-
-  private sendSubscribe(relayUrl: string, walletPubHex: string): void {
-    const slot = this.relays.get(relayUrl);
-    if (!slot?.ws || slot.ws.readyState !== WebSocket.OPEN) return;
-    try {
-      slot.ws.send(JSON.stringify({ action: "subscribe", pub: walletPubHex }));
-    } catch {
-      // Reconnect handles resubscribe
-    }
-  }
-
-  private ensureRelayConnected(relayUrl: string): void {
-    if (this.closed) return;
-    const slot = this.getOrCreateSlot(relayUrl);
-    if (slot.ws && (slot.ws.readyState === WebSocket.OPEN || slot.ws.readyState === WebSocket.CONNECTING)) {
-      return;
-    }
-
-    let ws: WebSocket;
-    try {
-      ws = new WebSocket(relayUrl, { maxPayload: MAX_WS_PAYLOAD_BYTES });
-      slot.ws = ws;
-    } catch {
-      this.scheduleReconnect(relayUrl, slot);
-      return;
-    }
-
-    ws.on("open", () => {
-      if (this.closed) {
-        ws.close();
-        return;
-      }
-      slot.reconnectDelay = 1000;
-      const subs = this.policy.listActive().filter((c) => c.relayUrl === relayUrl);
-      for (const conn of subs) {
-        this.sendSubscribe(relayUrl, conn.walletPubHex);
-      }
-    });
-
-    ws.on("message", (data, isBinary) => {
-      if (this.closed || isBinary) return;
-      let msg: unknown;
-      try {
-        const text = typeof data === "string" ? data : data.toString("utf8");
-        msg = JSON.parse(text);
-      } catch {
-        return;
-      }
-      if (!msg || typeof msg !== "object") return;
-      const obj = msg as { type?: unknown; envelope?: unknown };
-      if (obj.type !== "envelope" || !obj.envelope) return;
-
-      const task = this.handleEnvelope(relayUrl, obj.envelope).catch(() => {});
-      this.inFlight.add(task);
-      void task.finally(() => this.inFlight.delete(task));
-    });
-
-    ws.on("close", () => {
-      if (slot.ws === ws) slot.ws = null;
-      if (this.relays.get(relayUrl) !== slot) return;
-      this.scheduleReconnect(relayUrl, slot);
-    });
-
-    ws.on("error", () => {
-      // close event handles reconnect
-    });
-  }
-
-  private scheduleReconnect(relayUrl: string, slot: RelaySocketSlot): void {
-    if (this.closed || slot.reconnectTimer) return;
-    const hasActive =
-      relayUrl === this.defaultRelayUrl ||
-      this.policy.listActive().some((c) => c.relayUrl === relayUrl);
-    if (!hasActive) return;
-    const delay = slot.reconnectDelay;
-    slot.reconnectDelay = Math.min(30_000, slot.reconnectDelay * 2);
-    slot.reconnectTimer = setTimeout(() => {
-      slot.reconnectTimer = null;
-      this.ensureRelayConnected(relayUrl);
-    }, delay);
-    slot.reconnectTimer.unref?.();
-  }
-
   private sendEncryptedResponse(
     conn: ConnectionPolicy,
     reqId: string,
     payload: NwcResponsePayload
   ): void {
-    const slot = this.relays.get(conn.relayUrl);
-    if (!slot?.ws || slot.ws.readyState !== WebSocket.OPEN) return;
-    try {
-      const env = encryptEnvelope({
-        privHex: conn.walletPrivHex,
-        fromPubHex: conn.walletPubHex,
-        toPubHex: conn.clientPubHex,
-        dir: "res",
-        id: reqId,
-        ts: this.nowSeconds(),
-        payload,
-      });
-      slot.ws.send(JSON.stringify({ action: "send", envelope: env }));
-    } catch {
-      // Ignore send failure on closing socket
-    }
+    const socket = this.relays
+      .get(conn.relayUrl)
+      ?.find((s) => s.pubs().includes(conn.walletPubHex));
+    // Without a subscription (just revoked), any socket to the relay will do.
+    const target = socket ?? this.relays.get(conn.relayUrl)?.[0];
+    if (!target) return;
+    const env = encryptEnvelope({
+      privHex: conn.walletPrivHex,
+      fromPubHex: conn.walletPubHex,
+      toPubHex: conn.clientPubHex,
+      dir: "res",
+      id: reqId,
+      ts: this.nowSeconds(),
+      payload,
+    });
+    target.send({ action: "send", envelope: env });
   }
 
   private async handleEnvelope(relayUrl: string, rawEnvelope: unknown): Promise<void> {
@@ -372,31 +359,13 @@ export class NwcWalletHost {
 
     // Pick up any external CLI revocation or newly paired connection; fail closed on disk errors.
     try {
-      const added = this.policy.syncFromDisk();
-      const now = this.nowSeconds();
-      for (const id of added) {
-        const c = this.policy.get(id);
-        if (
-          c &&
-          !c.revoked &&
-          (c.expiresAt === undefined || now < c.expiresAt) &&
-          this.started &&
-          !this.closed
-        ) {
-          this.ensureRelayConnected(c.relayUrl);
-          this.sendSubscribe(c.relayUrl, c.walletPubHex);
-        }
-      }
+      if (this.policy.syncFromDisk().length > 0) this.syncRelays();
     } catch (err) {
-      try {
-        this.onEvent?.({
-          type: "request_error",
-          connectionId: "system",
-          detail: `syncFromDisk failed: ${err instanceof Error ? err.message : "unknown"}`,
-        });
-      } catch {
-        // Ignore observer error
-      }
+      this.emit({
+        type: "request_error",
+        connectionId: "system",
+        detail: `syncFromDisk failed: ${err instanceof Error ? err.message : "unknown"}`,
+      });
       return;
     }
 
@@ -419,7 +388,12 @@ export class NwcWalletHost {
       return;
     }
 
-    if (!req || typeof req !== "object" || typeof req.method !== "string") {
+    if (
+      !req ||
+      typeof req !== "object" ||
+      typeof req.method !== "string" ||
+      (req.expiresAt !== undefined && !Number.isFinite(req.expiresAt))
+    ) {
       this.sendEncryptedResponse(conn, env.id, {
         error: { code: "INVALID_PARAMS", message: "Invalid request payload" },
       });
@@ -429,6 +403,7 @@ export class NwcWalletHost {
     await this.policy.withConnectionLock(conn.connectionId, async () => {
       if (this.closed) return;
       try {
+        this.assertNotExpired(req);
         // Check active status BEFORE mutating seenIds / fsyncing disk.
         this.policy.assertActiveAndAllowed(conn, req.method);
         this.policy.checkAndRecordRequestId(
@@ -446,21 +421,30 @@ export class NwcWalletHost {
         const isPolicy = err instanceof NwcPolicyError;
         const code: NwcErrorCode = isPolicy ? err.code : "INTERNAL_ERROR";
         const clientMessage = isPolicy ? err.message : "Internal wallet error";
-        try {
-          this.onEvent?.({
-            type: "request_error",
-            connectionId: conn.connectionId,
-            detail: `${code}: ${err instanceof Error ? err.message : "Wallet error"}`,
-          });
-        } catch {
-          // Ignore observer error
-        }
+        this.emit({
+          type: "request_error",
+          connectionId: conn.connectionId,
+          detail: `${code}: ${err instanceof Error ? err.message : "Wallet error"}`,
+        });
         this.sendEncryptedResponse(conn, env.id, {
           resultType: req.method,
           error: { code, message: clientMessage },
         });
       }
     });
+  }
+
+  /**
+   * The client gives up at `expiresAt`, and its user may then pay again, so a request that sat in
+   * the relay or in a queue until then must not be paid.
+   */
+  private assertNotExpired(req: NwcRequestPayload): void {
+    if (req.expiresAt !== undefined && this.nowSeconds() > req.expiresAt) {
+      throw new NwcPolicyError(
+        "REQUEST_EXPIRED",
+        "Request expired before the wallet started it (check both clocks); nothing was done"
+      );
+    }
   }
 
   private parseRequestedAmountRaw(params: Record<string, unknown>): bigint | null {
@@ -493,6 +477,22 @@ export class NwcWalletHost {
       throw new NwcPolicyError("INVALID_PARAMS", "amountRaw and amountXno do not match");
     }
     return rawVal ?? xnoVal ?? null;
+  }
+
+  /**
+   * The money is already sent here, so a full disk must not turn into "payment failed". The
+   * reservation stays, with its hash, and reconciling commits it later.
+   */
+  private commitOrReport(connectionId: string, reservationId: string, hash: string): void {
+    try {
+      this.policy.commitSpend(connectionId, reservationId, hash);
+    } catch (err) {
+      this.emit({
+        type: "request_error",
+        connectionId,
+        detail: `paid (${hash}) but not recorded yet: ${err instanceof Error ? err.message : "write failed"}`,
+      });
+    }
   }
 
   private async dispatchMethod(
@@ -561,22 +561,43 @@ export class NwcWalletHost {
                 "idempotencyKey already used with different payment parameters"
               );
             }
-            if (prev.status === "pending") {
-              throw new NwcPolicyError(
-                "POLICY_DENIED",
-                "Payment with this idempotencyKey is currently pending or awaiting reconciliation"
-              );
+            let hash = prev.hash;
+            let paid = prev.status === "committed";
+            if (!paid) {
+              const settled = await this.settlePending(conn.connectionId, prev);
+              paid = settled === "confirmed";
+              if (settled === "stillPending") {
+                // The client is asking for this payment again: offer the network the same block.
+                this.policy.syncFromDisk();
+                this.policy.assertActiveAndAllowed(conn, "pay");
+                const again =
+                  prev.block && this.signer.rebroadcast
+                    ? await this.signer.rebroadcast(prev.block)
+                    : "unknown";
+                if (again !== "confirmed" || !prev.hash) {
+                  throw new NwcPolicyError(
+                    "OUTCOME_UNKNOWN",
+                    "The outcome of the payment with this idempotencyKey is still unknown; do not pay again"
+                  );
+                }
+                hash = prev.hash;
+                this.commitOrReport(conn.connectionId, prev.id, prev.hash);
+                paid = true;
+              }
             }
-            const pub = this.policy.toPublicConnection(conn);
-            return {
-              hash: prev.hash,
-              to: prev.to,
-              amountRaw: prev.amountRaw,
-              amountXno: rawToXno(prev.amountRaw),
-              idempotentReplay: true,
-              remainingInWindowRaw: pub.remainingInWindowRaw,
-              remainingInWindowXno: pub.remainingInWindowXno,
-            };
+            // A payment that turned out never to have happened is made anew below.
+            if (paid) {
+              const pub = this.policy.toPublicConnection(conn);
+              return {
+                hash,
+                to: prev.to,
+                amountRaw: prev.amountRaw,
+                amountXno: rawToXno(prev.amountRaw),
+                idempotentReplay: true,
+                remainingInWindowRaw: pub.remainingInWindowRaw,
+                remainingInWindowXno: pub.remainingInWindowXno,
+              };
+            }
           }
         }
 
@@ -584,7 +605,9 @@ export class NwcWalletHost {
           to: dest,
           amountRaw,
           idempotencyKey,
+          hashBeforeBroadcast: this.signer.checkBlockStatus !== undefined,
         });
+        this.activeReservations.add(reservationId);
 
         let sent: { hash: string; amountRaw: string; amountXno: string; to: string };
         try {
@@ -594,16 +617,26 @@ export class NwcWalletHost {
               assertCanBroadcast: () => {
                 this.policy.syncFromDisk();
                 this.policy.assertActiveAndAllowed(conn, "pay");
+                this.assertNotExpired(req);
               },
-              onSignedBlock: (hash, previous) => {
-                this.policy.recordPendingBlock(conn.connectionId, reservationId, hash, previous);
+              onSignedBlock: (hash, previous, block) => {
+                this.policy.recordPendingBlock(
+                  conn.connectionId,
+                  reservationId,
+                  hash,
+                  previous,
+                  block
+                );
               },
             }
           );
         } catch (err) {
           // On ambiguous broadcast outcomes, KEEP the reservation pending to prevent double-pay.
           if (err instanceof AmbiguousBroadcastError) {
-            throw new NwcPolicyError("INTERNAL_ERROR", "Broadcast outcome ambiguous; reservation held");
+            throw new NwcPolicyError(
+              "OUTCOME_UNKNOWN",
+              "The payment may or may not have been published; do not pay again. Ask again with the same idempotencyKey"
+            );
           }
           this.policy.releaseSpend(conn.connectionId, reservationId);
           if (err instanceof NwcPolicyError) throw err;
@@ -612,20 +645,18 @@ export class NwcWalletHost {
             throw new NwcPolicyError("INSUFFICIENT_BALANCE", "Insufficient confirmed balance");
           }
           throw err;
+        } finally {
+          this.activeReservations.delete(reservationId);
         }
 
         // Separate commit & observer callback from send catch so committed spends are NEVER released.
-        this.policy.commitSpend(conn.connectionId, reservationId, sent.hash);
+        this.commitOrReport(conn.connectionId, reservationId, sent.hash);
         const pub = this.policy.toPublicConnection(conn);
-        try {
-          this.onEvent?.({
-            type: "payment_sent",
-            connectionId: conn.connectionId,
-            detail: `${sent.amountXno} XNO -> ${sent.to} (${sent.hash})`,
-          });
-        } catch {
-          // Ignore observer error
-        }
+        this.emit({
+          type: "payment_sent",
+          connectionId: conn.connectionId,
+          detail: `${sent.amountXno} XNO -> ${sent.to} (${sent.hash})`,
+        });
         return {
           ...sent,
           remainingInWindowRaw: pub.remainingInWindowRaw,
@@ -676,23 +707,15 @@ export class NwcWalletHost {
 
   public async close(): Promise<void> {
     this.closed = true;
-    for (const slot of this.relays.values()) {
-      if (slot.reconnectTimer) {
-        clearTimeout(slot.reconnectTimer);
-        slot.reconnectTimer = null;
-      }
-      if (slot.ws) {
-        try {
-          slot.ws.terminate();
-        } catch {
-          // Ignore
-        }
-        slot.ws = null;
-      }
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.reconcileTimer) clearInterval(this.reconcileTimer);
+    for (const sockets of this.relays.values()) {
+      for (const socket of sockets) socket.close();
     }
     this.relays.clear();
     if (this.inFlight.size > 0) {
       await Promise.allSettled(Array.from(this.inFlight));
     }
+    this.policy.releaseDaemon();
   }
 }

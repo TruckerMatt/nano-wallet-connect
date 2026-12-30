@@ -10,6 +10,7 @@ import {
   rawToXno,
   UINT_RE,
   type NanoSigner,
+  type SignedStateBlock,
 } from "./types";
 
 const DEV_POW_THRESHOLD = 0xfff0000000000000n;
@@ -18,6 +19,28 @@ const UINT128_MAX = (1n << 128n) - 1n;
 const MAX_RPC_RESPONSE_BYTES = 1024 * 1024;
 const RETRIABLE_RPC_RE =
   /rate.?limit|too many|disabled|not allowed|not supported|unavailable|timeout|timed out|overloaded|connection error/i;
+
+/**
+ * Node answers that mean the block itself is unacceptable. "Old block" and "Fork" are not here: our
+ * block may be the one the node already has. Neither is "Gap previous": the node keeps such a block
+ * and can still accept it later.
+ */
+const DEFINITIVE_REJECTION_RE =
+  /bad signature|bad work|insufficient work|work is (?:insufficient|less than)|negative spend|unreceivable|block is invalid|invalid block|balance and amount delta|cannot follow the previous/i;
+const MAX_CHAIN_WALK = 64;
+/** Links of the network's epoch upgrade blocks, which are signed by the network and not the account. */
+const EPOCH_LINKS = new Set(
+  ["epoch v1 block", "epoch v2 block"].map((s) =>
+    Buffer.from(s, "ascii").toString("hex").toUpperCase().padEnd(64, "0")
+  )
+);
+
+interface VerifiedOwnBlock {
+  balanceRaw: bigint;
+  representative: string;
+  previous: string;
+  signedByAccount: boolean;
+}
 
 export class AmbiguousBroadcastError extends Error {
   public readonly blockHash?: string;
@@ -266,7 +289,7 @@ export class NanoRpcSigner implements NanoSigner {
   private parseAndVerifyOwnStateBlock(
     rawContents: unknown,
     expectedHash: string
-  ): { balanceRaw: bigint; representative: string; previous: string; account: string } | null {
+  ): VerifiedOwnBlock | null {
     let parsed: unknown = rawContents;
     if (typeof rawContents === "string") {
       try {
@@ -318,14 +341,9 @@ export class NanoRpcSigner implements NanoSigner {
     };
     const computedHash = computeStateBlockHash(canonical);
     if (!computedHash || computedHash !== expectedHash.toUpperCase()) return null;
-    const pubKey = tools.addressToPublicKey(this.address);
-    if (!tools.verifyBlock(pubKey, canonical)) return null;
-    return {
-      balanceRaw: bal,
-      representative: rep,
-      previous: canonical.previous,
-      account,
-    };
+    const signedByAccount = tools.verifyBlock(tools.addressToPublicKey(this.address), canonical);
+    if (!signedByAccount && !EPOCH_LINKS.has(linkHex)) return null;
+    return { balanceRaw: bal, representative: rep, previous: canonical.previous, signedByAccount };
   }
 
   private async verifyFrontierBlock(
@@ -359,22 +377,67 @@ export class NanoRpcSigner implements NanoSigner {
     };
   }
 
-  private async verifyBlockOnChain(expectedHash: string, preferredUrl?: string): Promise<boolean> {
-    try {
-      const { data } = await this.postRpc(
-        this.rpcUrls,
-        {
+  /** True when any configured node has the block and it verifies as ours. */
+  private async verifyBlockOnChain(expectedHash: string): Promise<boolean> {
+    for (const url of this.rpcUrls) {
+      try {
+        const { data } = await this.postRpc([url], {
           action: "block_info",
           json_block: "true",
           hash: expectedHash,
-        },
-        preferredUrl
-      );
-      if (typeof data.error === "string") return false;
-      return this.parseAndVerifyOwnStateBlock(data.contents, expectedHash) !== null;
-    } catch {
-      return false;
+        });
+        if (this.parseAndVerifyOwnStateBlock(data.contents, expectedHash)) return true;
+      } catch {
+        // Ask the next node
+      }
     }
+    return false;
+  }
+
+  /**
+   * Sends one signed block to the configured nodes until one accepts it.
+   * "rejected" needs a definitive rejection from every node that was tried and no node having the
+   * block; anything less is "unknown", because a node that failed to answer may have published it.
+   */
+  private async broadcast(
+    signed: SignedStateBlock,
+    expectedHash: string,
+    preferredUrl?: string
+  ): Promise<{ outcome: "accepted" | "rejected" | "unknown"; detail: string }> {
+    const urls = preferredUrl
+      ? [preferredUrl, ...this.rpcUrls.filter((u) => u !== preferredUrl)]
+      : this.rpcUrls;
+    let uncertain = false;
+    let detail = "no node answered";
+    for (const url of urls) {
+      try {
+        const { data } = await this.postRpc([url], {
+          action: "process",
+          json_block: "true",
+          subtype: "send",
+          block: signed,
+        });
+        if (typeof data.hash === "string" && data.hash.toUpperCase() === expectedHash) {
+          return { outcome: "accepted", detail: "" };
+        }
+        detail =
+          typeof data.error === "string" ? data.error : "node answered without the block's hash";
+        if (typeof data.error === "string" && DEFINITIVE_REJECTION_RE.test(data.error)) break;
+        uncertain = true;
+      } catch (err) {
+        detail = err instanceof Error ? err.message : "network error";
+        uncertain = true;
+      }
+    }
+    if (await this.verifyBlockOnChain(expectedHash)) return { outcome: "accepted", detail: "" };
+    return { outcome: uncertain ? "unknown" : "rejected", detail };
+  }
+
+  public async rebroadcast(signed: SignedStateBlock): Promise<"confirmed" | "unknown"> {
+    const hash = computeStateBlockHash(signed);
+    if (!hash || normalizeNanoAddress(signed.account) !== this.address) return "unknown";
+    const { outcome } = await this.broadcast(signed, hash);
+    return outcome === "accepted" ? "confirmed" : "unknown";
   }
 
   public async checkBlockStatus(
@@ -382,28 +445,32 @@ export class NanoRpcSigner implements NanoSigner {
     previousFrontier?: string
   ): Promise<"confirmed" | "rejected" | "unknown"> {
     if (!HEX_64_RE.test(expectedHash)) return "unknown";
+    const target = expectedHash.toUpperCase();
     try {
-      if (await this.verifyBlockOnChain(expectedHash.toUpperCase())) {
-        return "confirmed";
-      }
-      if (previousFrontier && HEX_64_RE.test(previousFrontier)) {
-        const { url, data: info } = await this.postRpc(this.rpcUrls, {
-          action: "account_info",
-          account: this.address,
-          representative: "true",
-        });
-        if (typeof info.error === "string") return "unknown";
-        const currentFrontier =
-          typeof info.frontier === "string" ? info.frontier.toUpperCase() : "";
-        if (
-          HEX_64_RE.test(currentFrontier) &&
-          currentFrontier !== previousFrontier.toUpperCase() &&
-          currentFrontier !== expectedHash.toUpperCase()
-        ) {
-          // Verify that the conflicting frontier itself is genuinely signed by us.
-          await this.verifyFrontierBlock(currentFrontier, url);
-          return "rejected";
+      if (await this.verifyBlockOnChain(target)) return "confirmed";
+      if (!previousFrontier || !HEX_64_RE.test(previousFrontier)) return "unknown";
+      // The block is dead only if another block signed by us was confirmed at the same position.
+      // A frontier that merely moved proves nothing: it may be a successor of our block.
+      const { url, data: info } = await this.postRpc(this.rpcUrls, {
+        action: "account_info",
+        account: this.address,
+      });
+      let cursor = typeof info.frontier === "string" ? info.frontier.toUpperCase() : "";
+      for (let i = 0; i < MAX_CHAIN_WALK; i++) {
+        if (cursor === target) return "confirmed";
+        if (!HEX_64_RE.test(cursor) || cursor === ZERO_HASH) return "unknown";
+        const { data } = await this.postRpc(
+          this.rpcUrls,
+          { action: "block_info", json_block: "true", hash: cursor },
+          url
+        );
+        const own = this.parseAndVerifyOwnStateBlock(data.contents, cursor);
+        if (!own) return "unknown";
+        if (own.previous === previousFrontier.toUpperCase()) {
+          const confirmed = data.confirmed === true || data.confirmed === "true";
+          return own.signedByAccount && confirmed ? "rejected" : "unknown";
         }
+        cursor = own.previous;
       }
       return "unknown";
     } catch {
@@ -446,7 +513,7 @@ export class NanoRpcSigner implements NanoSigner {
     params: { to: string; amountRaw: bigint },
     options?: {
       assertCanBroadcast?: () => void;
-      onSignedBlock?: (hash: string, previous: string) => void;
+      onSignedBlock?: (hash: string, previous: string, block?: SignedStateBlock) => void;
     }
   ): Promise<{
     hash: string;
@@ -476,7 +543,8 @@ export class NanoRpcSigner implements NanoSigner {
       if (!HEX_64_RE.test(frontier)) {
         throw new Error("Account has invalid or missing frontier");
       }
-      // NEVER trust account_info.balance or representative — verify signed frontier block locally!
+      // account_info's balance and representative are only claims. Signing on an understated balance
+      // would send the difference away, so both come from the hash-verified frontier block.
       const verifiedFrontier = await this.verifyFrontierBlock(frontier, url);
       const balanceRaw = verifiedFrontier.balanceRaw;
       const representative = verifiedFrontier.representative;
@@ -503,69 +571,26 @@ export class NanoRpcSigner implements NanoSigner {
       if (!expectedHash) {
         throw new Error("Failed to compute signed state block hash");
       }
-      // Persist expected hash & previous frontier BEFORE broadcasting for lost-reply recovery.
-      options?.onSignedBlock?.(expectedHash, frontier);
+      // Stored before broadcasting so that a lost reply or a crash can be resolved later.
+      options?.onSignedBlock?.(expectedHash, frontier, signed as SignedStateBlock);
 
-      let proc: Record<string, unknown>;
-      try {
-        const res = await this.postRpc(
-          this.rpcUrls,
-          {
-            action: "process",
-            json_block: "true",
-            subtype: "send",
-            block: signed,
-          },
-          url
-        );
-        proc = res.data;
-      } catch (err) {
-        if (await this.verifyBlockOnChain(expectedHash, url)) {
-          return {
-            hash: expectedHash,
-            amountRaw: params.amountRaw.toString(),
-            amountXno: rawToXno(params.amountRaw),
-            to: dest,
-          };
-        }
-        throw new AmbiguousBroadcastError(
-          `Broadcast outcome ambiguous: ${err instanceof Error ? err.message : "network error"}`,
-          expectedHash
-        );
+      const { outcome, detail } = await this.broadcast(
+        signed as SignedStateBlock,
+        expectedHash,
+        url
+      );
+      if (outcome === "rejected") {
+        throw new Error(`Failed to broadcast send block: ${detail}`);
       }
-
-      if (typeof proc.hash === "string" && HEX_64_RE.test(proc.hash)) {
-        const returnedHash = proc.hash.toUpperCase();
-        if (returnedHash !== expectedHash) {
-          throw new AmbiguousBroadcastError(
-            "RPC returned hash that does not match signed block",
-            expectedHash
-          );
-        }
-        return {
-          hash: expectedHash,
-          amountRaw: params.amountRaw.toString(),
-          amountXno: rawToXno(params.amountRaw),
-          to: dest,
-        };
+      if (outcome === "unknown") {
+        throw new AmbiguousBroadcastError(`Broadcast outcome ambiguous: ${detail}`, expectedHash);
       }
-
-      const errMsg = typeof proc.error === "string" ? proc.error : "Unknown RPC process error";
-      // Check if block actually landed on-chain before treating any process failure as rejected.
-      if (await this.verifyBlockOnChain(expectedHash, url)) {
-        return {
-          hash: expectedHash,
-          amountRaw: params.amountRaw.toString(),
-          amountXno: rawToXno(params.amountRaw),
-          to: dest,
-        };
-      }
-      // Only clearly unaccepted block-validation errors are safe to release immediately.
-      if (/bad signature|bad work|insufficient|unreceivable|negative|invalid block|not found/i.test(errMsg)) {
-        throw new Error(`Failed to broadcast send block: ${errMsg}`);
-      }
-      // Everything else (Old block, Fork, Already exists, Unknown/empty error, malformed hash) is ambiguous.
-      throw new AmbiguousBroadcastError(`Broadcast outcome ambiguous: ${errMsg}`, expectedHash);
+      return {
+        hash: expectedHash,
+        amountRaw: params.amountRaw.toString(),
+        amountXno: rawToXno(params.amountRaw),
+        to: dest,
+      };
     };
 
     const next = this.sendQueue.then(run, run);
