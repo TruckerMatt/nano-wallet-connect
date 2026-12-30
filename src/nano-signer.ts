@@ -29,6 +29,7 @@ const RETRIABLE_RPC_RE =
  */
 const DEFINITIVE_REJECTION_RE =
   /bad signature|bad work|insufficient work|work is (?:insufficient|less than)|negative spend|unreceivable|block is invalid|invalid block|balance and amount delta|cannot follow the previous/i;
+const BAD_WORK_RE = /bad work|insufficient work|work is (?:insufficient|less than)/i;
 const MAX_CHAIN_WALK = 64;
 const LEGACY_BLOCK_TYPES = new Set(["open", "send", "receive", "change"]);
 
@@ -435,11 +436,12 @@ export class NanoRpcSigner implements NanoSigner {
     signed: SignedStateBlock,
     expectedHash: string,
     preferredUrl?: string
-  ): Promise<{ outcome: "accepted" | "rejected" | "unknown"; detail: string }> {
+  ): Promise<{ outcome: "accepted" | "rejected" | "unknown"; detail: string; badWork?: boolean }> {
     const urls = preferredUrl
       ? [preferredUrl, ...this.rpcUrls.filter((u) => u !== preferredUrl)]
       : this.rpcUrls;
     let uncertain = false;
+    let badWork = false;
     let detail = "no node answered";
     for (const url of urls) {
       try {
@@ -454,6 +456,7 @@ export class NanoRpcSigner implements NanoSigner {
         }
         detail =
           typeof data.error === "string" ? data.error : "node answered without the block's hash";
+        badWork ||= BAD_WORK_RE.test(detail);
         if (typeof data.error !== "string" || !DEFINITIVE_REJECTION_RE.test(data.error)) {
           uncertain = true;
         }
@@ -463,13 +466,22 @@ export class NanoRpcSigner implements NanoSigner {
       }
     }
     if (await this.verifyBlockOnChain(expectedHash)) return { outcome: "accepted", detail: "" };
-    return { outcome: uncertain ? "unknown" : "rejected", detail };
+    return { outcome: uncertain ? "unknown" : "rejected", detail, badWork };
   }
 
   public async rebroadcast(signed: SignedStateBlock): Promise<"confirmed" | "unknown"> {
     const hash = computeStateBlockHash(signed);
     if (!hash || normalizeNanoAddress(signed.account) !== this.address) return "unknown";
-    const { outcome } = await this.broadcast(signed, hash);
+    let { outcome, badWork } = await this.broadcast(signed, hash);
+    if (outcome !== "accepted" && badWork) {
+      // The work is not part of the hash, so this is still the same block.
+      try {
+        const work = await this.getWork(signed.previous);
+        ({ outcome } = await this.broadcast({ ...signed, work }, hash));
+      } catch {
+        // Unknown, as before
+      }
+    }
     return outcome === "accepted" ? "confirmed" : "unknown";
   }
 
