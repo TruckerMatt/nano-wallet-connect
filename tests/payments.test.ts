@@ -1,17 +1,26 @@
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
 import { computeStateBlockHash } from "../src/blake2b";
 import { NwcClient, NwcClientError } from "../src/client";
 import { encryptEnvelope } from "../src/crypto";
 import { AmbiguousBroadcastError } from "../src/nano-signer";
-import { block } from "../src/nano-web";
+import { block, tools, wallet } from "../src/nano-web";
 import { NwcPolicyStore } from "../src/policy";
 import { createNwcRelay, type NwcRelayInstance } from "../src/relay";
 import type { ConnectionPolicy, NanoSigner } from "../src/types";
 import { NwcWalletHost, type NwcWalletHostOptions } from "../src/wallet-host";
 import { ACCT, fakeSigner, Ledger, RECIPIENT, rpcSigner, sleep, XNO } from "./helpers";
+
+const EPOCH_LINK = Buffer.from("epoch v2 block").toString("hex").toUpperCase().padEnd(64, "0");
+/** Only the network can sign real epoch blocks, so the tests put their own key in its place. */
+const TEST_EPOCH_KEY = wallet.legacyAccounts("E".repeat(64), 0, 0)[0].privateKey;
+vi.mock("../src/epoch", async () => {
+  const { wallet } = await import("../src/nano-web");
+  const link = Buffer.from("epoch v2 block").toString("hex").toUpperCase().padEnd(64, "0");
+  return { EPOCH_SIGNERS: new Map([[link, wallet.legacyAccounts("E".repeat(64), 0, 0)[0].publicKey]]) };
+});
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => {
@@ -83,18 +92,53 @@ describe("payments against lying or failing nodes", () => {
     expect(ledger.sends).toEqual([]);
   });
 
-  it("accepts an epoch upgrade block, signed by the network, as frontier", async () => {
-    const ledger = new Ledger(XNO);
-    const epoch = {
-      ...ledger.blocks.get(ledger.frontier)!,
-      previous: ledger.frontier,
-      link: Buffer.from("epoch v2 block").toString("hex").toUpperCase().padEnd(64, "0"),
-      signature: "1".repeat(128),
-    };
+  /** Adds an epoch block for our account that `key` signed and that changes the balance by `extra`. */
+  function addEpoch(ledger: Ledger, key: string, extra = 0n) {
+    const epoch = block.send(
+      {
+        walletBalanceRaw: (ledger.balance + extra).toString(),
+        fromAddress: ACCT.address,
+        toAddress: tools.publicKeyToAddress(EPOCH_LINK),
+        representativeAddress: RECIPIENT,
+        frontier: ledger.frontier,
+        amountRaw: "0",
+        work: "0",
+      },
+      key
+    ) as unknown as Record<string, string>;
     ledger.frontier = computeStateBlockHash(epoch as never)!;
     ledger.blocks.set(ledger.frontier, epoch);
+  }
+
+  it("signs on an epoch block of the network", async () => {
+    const ledger = new Ledger(XNO);
+    addEpoch(ledger, TEST_EPOCH_KEY);
     await rpcSigner(ledger).send({ to: RECIPIENT, amountRaw: 5n });
     expect(ledger.sends.map((s) => s.amountRaw)).toEqual([5n]);
+  });
+
+  it("does not sign on an epoch block that a node invented", async () => {
+    const forged = new Ledger(XNO);
+    addEpoch(forged, "9".repeat(64));
+    await expect(rpcSigner(forged).send({ to: RECIPIENT, amountRaw: 5n })).rejects.toThrow(/verif/i);
+    const richer = new Ledger(XNO);
+    addEpoch(richer, TEST_EPOCH_KEY, 1n);
+    await expect(rpcSigner(richer).send({ to: RECIPIENT, amountRaw: 5n })).rejects.toThrow(/verif/i);
+    expect([...forged.sends, ...richer.sends]).toEqual([]);
+  });
+
+  it("knows the network's real epoch signers", async () => {
+    const { EPOCH_SIGNERS } = await vi.importActual<typeof import("../src/epoch")>("../src/epoch");
+    expect(EPOCH_SIGNERS.get(EPOCH_LINK)).toBe(
+      tools
+        .addressToPublicKey("nano_3qb6o6i1tkzr6jwr5s7eehfxwg9x6eemitdinbpi7u8bjjwsgqfj4wzser3x")
+        .toUpperCase()
+    );
+    expect([...EPOCH_SIGNERS.values()][0]).toBe(
+      tools
+        .addressToPublicKey("nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3")
+        .toUpperCase()
+    );
   });
 
   it("does not call a payment rejected when an earlier node may have published it", async () => {

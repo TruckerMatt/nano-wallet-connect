@@ -8,6 +8,7 @@ import { NwcClient } from "../src/client";
 import { encryptEnvelope, generateX25519KeyPair } from "../src/crypto";
 import { NwcPolicyStore } from "../src/policy";
 import { createNwcRelay, type NwcRelayOptions } from "../src/relay";
+import { RelaySocket } from "../src/relay-socket";
 import { NwcWalletHost } from "../src/wallet-host";
 import { fakeSigner, until } from "./helpers";
 
@@ -181,6 +182,23 @@ describe("relay", () => {
         });
     });
     expect(status).toBe(200);
+  });
+
+  it("delivers every queued answer before a graceful close, whatever the send pace", async () => {
+    const relay = await startRelay();
+    const reader = (await dial(relay.url)) as WebSocket;
+    const { publicKeyHex } = generateX25519KeyPair();
+    let received = 0;
+    reader.on("message", (d) => {
+      if (JSON.parse(d.toString()).type === "envelope") received++;
+    });
+    reader.send(JSON.stringify({ action: "subscribe", pub: publicKeyHex }));
+    const socket = new RelaySocket(relay.url, 30_000, () => undefined, () => undefined);
+    for (let i = 0; i < 16; i++) {
+      socket.send({ action: "send", envelope: envelope(publicKeyHex, `answer_${i}_abcdef`) });
+    }
+    await socket.closeGracefully(3000);
+    await until(() => received === 16, 1000);
   });
 
   it("buffers nothing, and keeps running, with a buffer size of 0", async () => {

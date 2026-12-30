@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { blake2b, bytesToHex, computeStateBlockHash, hexToBytes } from "./blake2b";
+import { EPOCH_SIGNERS } from "./epoch";
 import { block, tools, wallet } from "./nano-web";
 import {
   HEX_128_RE,
@@ -22,19 +23,14 @@ const RETRIABLE_RPC_RE =
 
 /**
  * Node answers that say the block itself is unacceptable. They only choose the wording of the error:
- * a node can publish a block and deny it, so nothing is ever released because of them. "Old block" and "Fork" are not here: our
- * block may be the one the node already has. Neither is "Gap previous": the node keeps such a block
- * and can still accept it later.
+ * a node can publish a block and deny it, so nothing is ever released because of them. "Old block"
+ * and "Fork" are not here: our block may be the one the node already has. Neither is "Gap previous":
+ * the node keeps such a block and can still accept it later.
  */
 const DEFINITIVE_REJECTION_RE =
   /bad signature|bad work|insufficient work|work is (?:insufficient|less than)|negative spend|unreceivable|block is invalid|invalid block|balance and amount delta|cannot follow the previous/i;
 const MAX_CHAIN_WALK = 64;
-/** Links of the network's epoch upgrade blocks, which are signed by the network and not the account. */
-const EPOCH_LINKS = new Set(
-  ["epoch v1 block", "epoch v2 block"].map((s) =>
-    Buffer.from(s, "ascii").toString("hex").toUpperCase().padEnd(64, "0")
-  )
-);
+const LEGACY_BLOCK_TYPES = new Set(["open", "send", "receive", "change"]);
 
 interface VerifiedOwnBlock {
   balanceRaw: bigint;
@@ -343,7 +339,10 @@ export class NanoRpcSigner implements NanoSigner {
     const computedHash = computeStateBlockHash(canonical);
     if (!computedHash || computedHash !== expectedHash.toUpperCase()) return null;
     const signedByAccount = tools.verifyBlock(tools.addressToPublicKey(this.address), canonical);
-    if (!signedByAccount && !EPOCH_LINKS.has(linkHex)) return null;
+    if (!signedByAccount) {
+      const epochSigner = EPOCH_SIGNERS.get(linkHex);
+      if (!epochSigner || !tools.verifyBlock(epochSigner, canonical)) return null;
+    }
     return { balanceRaw: bal, representative: rep, previous: canonical.previous, signedByAccount };
   }
 
@@ -372,10 +371,43 @@ export class NanoRpcSigner implements NanoSigner {
         `RPC frontier block ${frontier.toUpperCase()} failed local hash/signature verification`
       );
     }
+    if (!verified.signedByAccount) await this.verifyEpochBlock(verified, preferredUrl);
     return {
       balanceRaw: verified.balanceRaw,
       representative: verified.representative,
     };
+  }
+
+  /**
+   * An epoch block must leave balance and representative as they were. A legacy predecessor cannot be
+   * compared, so there the network's signature has to be enough.
+   */
+  private async verifyEpochBlock(epoch: VerifiedOwnBlock, preferredUrl?: string): Promise<void> {
+    if (epoch.previous === ZERO_HASH) {
+      if (epoch.balanceRaw === 0n) return;
+      throw new Error("Failed to verify epoch block: it opens the account with a balance");
+    }
+    const { data } = await this.postRpc(
+      this.rpcUrls,
+      { action: "block_info", json_block: "true", hash: epoch.previous },
+      preferredUrl
+    );
+    let contents = data.contents;
+    try {
+      if (typeof contents === "string") contents = JSON.parse(contents);
+    } catch {
+      // Refused below
+    }
+    const type = (contents as { type?: unknown } | null | undefined)?.type;
+    if (typeof type === "string" && LEGACY_BLOCK_TYPES.has(type)) return;
+    const before = this.parseAndVerifyOwnStateBlock(contents, epoch.previous);
+    if (
+      !before ||
+      before.balanceRaw !== epoch.balanceRaw ||
+      before.representative !== epoch.representative
+    ) {
+      throw new Error("Failed to verify epoch block against the block before it");
+    }
   }
 
   /** True when any configured node has the block and it verifies as ours. */
