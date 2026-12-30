@@ -93,15 +93,19 @@ For `pay`, two errors do **not** mean that the payment failed:
 - `TIMEOUT` (raised by the client): no answer arrived. The payment may have been made.
 - `OUTCOME_UNKNOWN`: the wallet signed a block and does not know that the network has it. That includes blocks which nodes rejected, because a node can publish a block and deny it.
 
-After either one, never send a new payment. Repeat the same request with the same `idempotencyKey`: the wallet then returns the original receipt, re-broadcasts the identical block, or answers `OUTCOME_UNKNOWN` again. A client must therefore put a key on every `pay` and give it back to its caller with the error. A key belongs to one `to` and amount.
+After either one, never send a new payment. Repeat the same request with the same `idempotencyKey`: the wallet then returns the original receipt, re-broadcasts the identical block, or answers `OUTCOME_UNKNOWN` again. If the block became the payment of another request in the meantime (see below), it makes the payment anew, with a block of its own. A client must therefore put a key on every `pay` and give it back to its caller with the error. A key belongs to one `to` and amount.
 
 A request `id` that the wallet has seen before (delivered twice, or replayed by the relay after a restart) is never answered with an error. The wallet repeats what it knows about the payment with that `idempotencyKey`, or stays silent. `REPLAY_DETECTED` only reports a request timestamp outside the allowed window. `REQUEST_EXPIRED` is likewise replaced by the outcome of an earlier attempt with the same key, if there was one.
 
 For `pay`, a client treats `REPLAY_DETECTED`, a response outside its own clock-skew window, and a malformed response as `OUTCOME_UNKNOWN`.
 
-`TRY_AGAIN`: nothing was sent for this request, because its block would be the same as that of another payment: an earlier one is not settled, or the node is behind. Repeat the request later with the same `idempotencyKey`.
+`TRY_AGAIN`: nothing was sent for this request, because its block would be the same as that of another payment that was made or is being settled, or because the node is behind. Repeat the request later with the same `idempotencyKey`.
 
 A block hash belongs to exactly one payment. A wallet must never return the same `hash` as the receipt of two payments with different keys, or to two clients.
+
+One `pay` request leads to at most one payment. If its block is identical to that of an earlier payment whose outcome is unknown, a wallet must not publish it for the earlier one and then sign another. It either finds the block on the chain, credits the earlier payment and signs at the next position, or it moves the block to the new payment, in one durable write before it broadcasts. The earlier payment then has no block and does not count against its budget.
+
+Only a success response is a receipt. Error responses must not contain a block hash, and a client must not take a block that it finds on the chain as proof that its own request was paid.
 
 ---
 
