@@ -6,13 +6,15 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { assertValidRelayUrl, derivePublicKeyHex } from "./crypto";
+import { acquireFileLock } from "./file-lock";
 import {
   ALL_NWC_METHODS,
   BUDGET_PERIOD_SECONDS,
@@ -28,6 +30,7 @@ import {
   type NwcMethod,
   type PublicConnectionInfo,
   type SerializedNwcState,
+  type SignedStateBlock,
   type SpentBucketEntry,
 } from "./types";
 
@@ -38,12 +41,28 @@ const MAX_SPENDS_PER_CONN = 500;
 const MAX_FOLDED_IDEMPOTENCY = 1000;
 const MAX_PENDING_SPENDS = 100;
 const DEFAULT_MAX_CLOCK_SKEW_SEC = 120;
-const LOCK_STALE_MS = 30_000;
-const LOCK_WAIT_MS = 5_000;
+const LOCK_WAIT_MS = 10_000;
+const RENAME_RETRY_MS = 2_000;
 const WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
 
 function sleepSyncMs(ms: number): void {
   Atomics.wait(WAIT_BUF, 0, 0, ms);
+}
+
+/** On Windows a virus scanner or backup tool can briefly hold the target open. */
+function renameWithRetry(from: string, to: string): void {
+  const deadline = Date.now() + RENAME_RETRY_MS;
+  for (;;) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      const transient = code === "EPERM" || code === "EACCES" || code === "EBUSY";
+      if (!transient || Date.now() >= deadline) throw err;
+      sleepSyncMs(10);
+    }
+  }
 }
 
 function getBucketSizeSeconds(period: BudgetPeriod): number | null {
@@ -67,6 +86,10 @@ export class NwcPolicyStore {
   private readonly byWalletPub = new Map<string, string>();
   private readonly locks = new Map<string, Promise<unknown>>();
   private lastLoadedSig = "";
+  private inTransaction = false;
+  private releaseDaemonLock: (() => void) | null = null;
+  /** Key pairs already checked, so re-reading the file does not redo one X25519 operation per pairing. */
+  private readonly verifiedKeyPairs = new Set<string>();
 
   private static fileSig(filePath: string): string {
     const st = statSync(filePath);
@@ -74,9 +97,11 @@ export class NwcPolicyStore {
   }
 
   constructor(options: { stateFile?: string; nowSeconds?: () => number } = {}) {
-    this.stateFile = options.stateFile;
+    this.stateFile = options.stateFile === undefined ? undefined : resolve(options.stateFile);
     this.nowSeconds = options.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
-    this.load();
+    if (this.stateFile && existsSync(this.stateFile)) {
+      this.withFileLock(() => this.reload());
+    }
   }
 
   private parseStateFile(): { connections: ConnectionPolicy[]; sig: string } | null {
@@ -197,8 +222,12 @@ export class NwcPolicyStore {
       const walletPub = conn.walletPubHex.toLowerCase();
       const walletPriv = conn.walletPrivHex.toLowerCase();
       const clientPub = conn.clientPubHex.toLowerCase();
-      if (derivePublicKeyHex(walletPriv) !== walletPub) {
-        throw new Error(`walletPrivHex does not match walletPubHex for ${conn.connectionId}`);
+      const pairKey = `${walletPriv}:${walletPub}`;
+      if (!this.verifiedKeyPairs.has(pairKey)) {
+        if (derivePublicKeyHex(walletPriv) !== walletPub) {
+          throw new Error(`walletPrivHex does not match walletPubHex for ${conn.connectionId}`);
+        }
+        this.verifiedKeyPairs.add(pairKey);
       }
       if (walletPub === clientPub) {
         throw new Error(`walletPubHex and clientPubHex must differ for ${conn.connectionId}`);
@@ -227,6 +256,12 @@ export class NwcPolicyStore {
         seenSpendIds.add(s.id);
         if (s.hash !== undefined && (typeof s.hash !== "string" || !HEX_64_RE.test(s.hash))) {
           throw new Error("Invalid spend hash in NWC state file");
+        }
+        if (s.previous !== undefined && (typeof s.previous !== "string" || !HEX_64_RE.test(s.previous))) {
+          throw new Error("Invalid spend previous hash in NWC state file");
+        }
+        if (s.block !== undefined && (!s.block || typeof s.block !== "object" || Array.isArray(s.block))) {
+          throw new Error("Invalid spend block in NWC state file");
         }
         if (s.idempotencyKey !== undefined && typeof s.idempotencyKey !== "string") {
           throw new Error("Invalid idempotencyKey in NWC state file");
@@ -269,196 +304,159 @@ export class NwcPolicyStore {
     return { connections: out, sig };
   }
 
-  private load(): void {
-    const result = this.parseStateFile();
-    if (!result) return;
-    this.connections.clear();
-    this.byWalletPub.clear();
-    for (const conn of result.connections) {
-      this.connections.set(conn.connectionId, conn);
-      this.byWalletPub.set(conn.walletPubHex, conn.connectionId);
-    }
-    this.lastLoadedSig = result.sig;
+  /** Path that is the same for every process, whatever relative path or symlink it was given. */
+  private canonicalStateFile(): string {
+    const file = this.stateFile!;
+    if (existsSync(file)) return realpathSync(file);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    return join(realpathSync(dirname(file)), basename(file));
   }
 
-  private lockDepth = 0;
-
-  private withStateFileLock<T>(fn: () => T): T {
-    if (!this.stateFile || this.lockDepth > 0) {
-      return fn();
-    }
-    mkdirSync(dirname(this.stateFile), { recursive: true, mode: 0o700 });
-    const lockPath = `${this.stateFile}.lock`;
-    const deadline = Date.now() + LOCK_WAIT_MS;
-    let lockFd: number | undefined;
-
-    while (lockFd === undefined) {
-      try {
-        lockFd = openSync(lockPath, "wx", 0o600);
-        writeFileSync(lockFd, `${process.pid}:${Date.now()}`, "utf8");
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if (code !== "EEXIST") throw err;
-        try {
-          const st = statSync(lockPath);
-          if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-            unlinkSync(lockPath);
-            continue;
-          }
-        } catch {
-          continue;
-        }
-        if (Date.now() >= deadline) {
-          throw new Error("Timed out acquiring NWC state file lock");
-        }
-        sleepSyncMs(5);
-      }
-    }
-
-    this.lockDepth += 1;
+  private withFileLock<T>(fn: () => T): T {
+    const release = acquireFileLock(`${this.canonicalStateFile()}.lock`, LOCK_WAIT_MS);
+    if (!release) throw new Error("Timed out waiting for the NWC state file lock");
     try {
       return fn();
     } finally {
-      this.lockDepth -= 1;
-      try {
-        closeSync(lockFd);
-      } catch {
-        // Ignore
-      }
-      try {
-        unlinkSync(lockPath);
-      } catch {
-        // Ignore
-      }
+      release();
     }
-  }
-
-  private mergeConnectionFromDisk(existing: ConnectionPolicy, disk: ConnectionPolicy): void {
-    // Revocation is strictly sticky and can NEVER be undone by a concurrent write!
-    if (disk.revoked) {
-      existing.revoked = true;
-    }
-
-    // Merge spends monotonically by id (committed beats pending; never drop disk spends).
-    const spendMap = new Map<string, ConnectionSpendEntry>();
-    for (const s of existing.spends) spendMap.set(s.id, { ...s });
-    for (const s of disk.spends) {
-      const cur = spendMap.get(s.id);
-      if (!cur) {
-        spendMap.set(s.id, { ...s });
-      } else if (cur.status !== "committed" && s.status === "committed") {
-        spendMap.set(s.id, { ...s });
-      } else if (!cur.hash && s.hash) {
-        spendMap.set(s.id, { ...cur, hash: s.hash, previous: cur.previous ?? s.previous });
-      }
-    }
-    existing.spends = Array.from(spendMap.values()).sort((a, b) => a.ts - b.ts);
-
-    // Merge spentBuckets conservatively (max per bucketStart).
-    const bucketMap = new Map<number, bigint>();
-    for (const b of existing.spentBuckets ?? []) {
-      const cur = bucketMap.get(b.bucketStart) ?? 0n;
-      const val = BigInt(b.amountRaw);
-      bucketMap.set(b.bucketStart, val > cur ? val : cur);
-    }
-    for (const b of disk.spentBuckets ?? []) {
-      const cur = bucketMap.get(b.bucketStart) ?? 0n;
-      const val = BigInt(b.amountRaw);
-      bucketMap.set(b.bucketStart, val > cur ? val : cur);
-    }
-    existing.spentBuckets = Array.from(bucketMap.entries())
-      .sort((a, b) => a[0] - b[0])
-      .map(([bucketStart, amt]) => ({ bucketStart, amountRaw: amt.toString() }));
-
-    const curTotal = BigInt(existing.spentTotalRaw ?? "0");
-    const diskTotal = BigInt(disk.spentTotalRaw ?? "0");
-    existing.spentTotalRaw = (diskTotal > curTotal ? diskTotal : curTotal).toString();
-
-    if (disk.foldedIdempotency) {
-      const cleanFolded = Object.create(null) as Record<
-        string,
-        { to: string; amountRaw: string; hash: string }
-      >;
-      for (const [k, v] of Object.entries(existing.foldedIdempotency ?? {})) {
-        if (k !== "__proto__" && k !== "constructor" && k !== "prototype") cleanFolded[k] = v;
-      }
-      for (const [k, v] of Object.entries(disk.foldedIdempotency)) {
-        if (k !== "__proto__" && k !== "constructor" && k !== "prototype") cleanFolded[k] = v;
-      }
-      existing.foldedIdempotency = cleanFolded;
-    }
-
-    // Union seenIds so concurrent daemons never accept replayed request IDs.
-    const seenMap = new Map<string, number>();
-    for (const e of existing.seenIds) seenMap.set(e.id, Math.max(seenMap.get(e.id) ?? 0, e.ts));
-    for (const e of disk.seenIds) seenMap.set(e.id, Math.max(seenMap.get(e.id) ?? 0, e.ts));
-    existing.seenIds = Array.from(seenMap.entries())
-      .sort((a, b) => a[1] - b[1])
-      .map(([id, ts]) => ({ id, ts }));
   }
 
   /**
-   * Monotonically merges external revocations, spends, and newly paired connections from disk
-   * so concurrent daemons or CLI runs cannot undo revocations or bypass budgets.
+   * Replaces memory with what is on disk. Existing connection objects are updated in place because
+   * callers hold references to them. The file is the only source of truth: merging old memory into
+   * it would bring back released reservations and undo revocations.
    */
-  public syncFromDisk(): string[] {
-    if (!this.stateFile || !existsSync(this.stateFile)) return [];
-    const sig = NwcPolicyStore.fileSig(this.stateFile);
-    if (sig === this.lastLoadedSig) return [];
-
+  private reload(stickyRevocations = true): string[] {
     const disk = this.parseStateFile();
     if (!disk) return [];
-    const newlyAddedIds: string[] = [];
+    const added: string[] = [];
+    const onDisk = new Set<string>();
     for (const diskConn of disk.connections) {
+      onDisk.add(diskConn.connectionId);
       const existing = this.connections.get(diskConn.connectionId);
       if (!existing) {
         this.connections.set(diskConn.connectionId, diskConn);
         this.byWalletPub.set(diskConn.walletPubHex, diskConn.connectionId);
-        newlyAddedIds.push(diskConn.connectionId);
-      } else {
-        this.mergeConnectionFromDisk(existing, diskConn);
+        added.push(diskConn.connectionId);
+        continue;
       }
+      const revoked = diskConn.revoked || (stickyRevocations && existing.revoked);
+      for (const key of Object.keys(existing)) {
+        if (!(key in diskConn)) delete (existing as unknown as Record<string, unknown>)[key];
+      }
+      Object.assign(existing, diskConn, { revoked });
+    }
+    for (const [id, conn] of this.connections) {
+      if (onDisk.has(id)) continue;
+      // Removed from the file by hand: anything still holding the object must see it as unusable.
+      conn.revoked = true;
+      this.connections.delete(id);
+      this.byWalletPub.delete(conn.walletPubHex);
     }
     this.lastLoadedSig = disk.sig;
-    return newlyAddedIds;
+    return added;
   }
 
-  public save(): void {
-    if (!this.stateFile) return;
-    this.withStateFileLock(() => {
-      // Never overwrite an external CLI revocation or concurrent daemon spend on save.
-      this.syncFromDisk();
-      mkdirSync(dirname(this.stateFile!), { recursive: true, mode: 0o700 });
-      const payload: SerializedNwcState = {
-        version: 1,
-        connections: Array.from(this.connections.values()),
-      };
-      const tmp = `${this.stateFile}.tmp-${randomBytes(8).toString("hex")}`;
-      let fd: number | undefined;
+  /**
+   * Runs `fn` as one read-modify-write of the state file while holding the cross-process lock, so
+   * no other process's change can be lost. `fn` must be synchronous and must validate before it
+   * mutates. If the write fails, memory goes back to what is on disk.
+   */
+  private transact<T>(fn: () => T): T {
+    if (!this.stateFile || this.inTransaction) return fn();
+    return this.withFileLock(() => {
+      this.reload();
+      this.inTransaction = true;
       try {
-        fd = openSync(tmp, "wx", 0o600);
-        writeFileSync(fd, JSON.stringify(payload, null, 2), { encoding: "utf8" });
-        fsyncSync(fd);
-        closeSync(fd);
-        fd = undefined;
-        renameSync(tmp, this.stateFile!);
-        this.lastLoadedSig = NwcPolicyStore.fileSig(this.stateFile!);
-      } catch (err) {
-        if (fd !== undefined) {
-          try {
-            closeSync(fd);
-          } catch {
-            // Ignore close failure
-          }
-        }
+        const result = fn();
         try {
-          unlinkSync(tmp);
-        } catch {
-          // Ignore cleanup failure
+          this.writeStateFile();
+        } catch (err) {
+          if (existsSync(this.stateFile!)) {
+            this.reload(false);
+          } else {
+            this.connections.clear();
+            this.byWalletPub.clear();
+          }
+          throw err;
         }
-        throw err;
+        return result;
+      } finally {
+        this.inTransaction = false;
       }
     });
+  }
+
+  private writeStateFile(): void {
+    const target = this.canonicalStateFile();
+    const payload: SerializedNwcState = {
+      version: 1,
+      connections: Array.from(this.connections.values()),
+    };
+    const tmp = `${target}.tmp-${randomBytes(8).toString("hex")}`;
+    let fd: number | undefined;
+    try {
+      fd = openSync(tmp, "wx", 0o600);
+      writeFileSync(fd, JSON.stringify(payload, null, 2), { encoding: "utf8" });
+      fsyncSync(fd);
+      closeSync(fd);
+      fd = undefined;
+      renameWithRetry(tmp, target);
+      this.lastLoadedSig = NwcPolicyStore.fileSig(target);
+    } catch (err) {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close failure
+        }
+      }
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // Ignore cleanup failure
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Picks up changes other processes made (`nano-nwc revoke`, `nano-nwc pair`).
+   * Returns the ids of connections that were not known before.
+   */
+  public syncFromDisk(): string[] {
+    if (!this.stateFile || this.inTransaction || !existsSync(this.stateFile)) return [];
+    try {
+      if (NwcPolicyStore.fileSig(this.stateFile) === this.lastLoadedSig) return [];
+    } catch {
+      // Being replaced right now: wait for the lock and read it.
+    }
+    return this.withFileLock(() => this.reload());
+  }
+
+  /** Rewrites the state file. Every mutating method already persists its own change. */
+  public save(): void {
+    this.transact(() => undefined);
+  }
+
+  /**
+   * Claims this state file for one wallet daemon until `releaseDaemon()` or process death.
+   * Two daemons would each answer every request, and so pay twice.
+   */
+  public claimDaemon(): void {
+    if (!this.stateFile || this.releaseDaemonLock) return;
+    const file = this.canonicalStateFile();
+    const release = acquireFileLock(`${file}.daemon.lock`, 0);
+    if (!release) {
+      throw new Error(`Another wallet daemon is already running on state file ${file}`);
+    }
+    this.releaseDaemonLock = release;
+  }
+
+  public releaseDaemon(): void {
+    this.releaseDaemonLock?.();
+    this.releaseDaemonLock = null;
   }
 
   public withConnectionLock<T>(connectionId: string, fn: () => Promise<T>): Promise<T> {
@@ -514,9 +512,6 @@ export class NwcPolicyStore {
     if (walletPubHex === clientPubHex) {
       throw new Error("walletPubHex and clientPubHex must differ");
     }
-    if (this.byWalletPub.has(walletPubHex)) {
-      throw new Error("Connection walletPubHex already exists");
-    }
     if (input.allowedRecipients !== undefined && input.allowedRecipients.length === 0) {
       throw new Error("allowedRecipients cannot be empty; omit it to allow any recipient");
     }
@@ -545,16 +540,14 @@ export class NwcPolicyStore {
       spentTotalRaw: "0",
       seenIds: [],
     };
-    this.connections.set(connectionId, record);
-    this.byWalletPub.set(walletPubHex, connectionId);
-    try {
-      this.save();
-    } catch (err) {
-      this.connections.delete(connectionId);
-      this.byWalletPub.delete(walletPubHex);
-      throw err;
-    }
-    return record;
+    return this.transact(() => {
+      if (this.byWalletPub.has(walletPubHex)) {
+        throw new Error("Connection walletPubHex already exists");
+      }
+      this.connections.set(connectionId, record);
+      this.byWalletPub.set(walletPubHex, connectionId);
+      return record;
+    });
   }
 
   public get(connectionId: string): ConnectionPolicy | undefined {
@@ -578,18 +571,10 @@ export class NwcPolicyStore {
   }
 
   public revoke(connectionId: string): ConnectionPolicy | undefined {
-    return this.withStateFileLock(() => {
-      this.syncFromDisk();
+    return this.transact(() => {
       const conn = this.connections.get(connectionId);
       if (!conn) return undefined;
-      const prev = conn.revoked;
       conn.revoked = true;
-      try {
-        this.save();
-      } catch (err) {
-        conn.revoked = prev;
-        throw err;
-      }
       return conn;
     });
   }
@@ -668,8 +653,7 @@ export class NwcPolicyStore {
     ts: number,
     maxClockSkewSec = DEFAULT_MAX_CLOCK_SKEW_SEC
   ): void {
-    this.withStateFileLock(() => {
-      this.syncFromDisk();
+    this.transact(() => {
       const conn = this.connections.get(connectionId);
       if (!conn) throw new NwcPolicyError("UNAUTHORIZED", "Unknown connection");
       const now = this.nowSeconds();
@@ -679,7 +663,6 @@ export class NwcPolicyStore {
           "Request timestamp outside allowed clock-skew window"
         );
       }
-      const prevSeen = conn.seenIds.slice();
       // Never evict active-window entries; fail closed if capped within the skew window.
       const cutoff = now - Math.max(maxClockSkewSec * 2, 300);
       const activeSeen = conn.seenIds.filter((e) => e.ts >= cutoff);
@@ -694,12 +677,6 @@ export class NwcPolicyStore {
       }
       activeSeen.push({ id: reqId, ts });
       conn.seenIds = activeSeen;
-      try {
-        this.save();
-      } catch (err) {
-        conn.seenIds = prevSeen;
-        throw err;
-      }
     });
   }
 
@@ -728,10 +705,15 @@ export class NwcPolicyStore {
 
   public reserveSpend(
     connectionId: string,
-    params: { to: string; amountRaw: bigint; idempotencyKey?: string }
+    params: {
+      to: string;
+      amountRaw: bigint;
+      idempotencyKey?: string;
+      /** The signer records the block hash before broadcasting (see `NanoSigner.checkBlockStatus`). */
+      hashBeforeBroadcast?: boolean;
+    }
   ): string {
-    return this.withStateFileLock(() => {
-      this.syncFromDisk();
+    return this.transact(() => {
       const conn = this.connections.get(connectionId);
       if (!conn) throw new NwcPolicyError("UNAUTHORIZED", "Unknown connection");
       this.assertActiveAndAllowed(conn, "pay");
@@ -750,13 +732,12 @@ export class NwcPolicyStore {
           `Amount ${rawToXno(params.amountRaw)} XNO exceeds per-tx cap of ${rawToXno(maxPerTx)} XNO`
         );
       }
-      if (conn.allowedRecipients && conn.allowedRecipients.length > 0) {
-        if (!conn.allowedRecipients.includes(dest)) {
-          throw new NwcPolicyError(
-            "RECIPIENT_NOT_ALLOWED",
-            `Recipient ${dest} is not in connection allowlist`
-          );
-        }
+      // An empty list (only possible in a hand-edited file) allows nobody.
+      if (conn.allowedRecipients && !conn.allowedRecipients.includes(dest)) {
+        throw new NwcPolicyError(
+          "RECIPIENT_NOT_ALLOWED",
+          `Recipient ${dest} is not in connection allowlist`
+        );
       }
 
       const pendingCount = conn.spends.filter((s) => s.status === "pending").length;
@@ -777,7 +758,6 @@ export class NwcPolicyStore {
         );
       }
 
-      const prevSpends = conn.spends.slice();
       const reservationId = `res_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
       const entry: ConnectionSpendEntry = {
         id: reservationId,
@@ -785,36 +765,34 @@ export class NwcPolicyStore {
         to: dest,
         amountRaw: params.amountRaw.toString(),
         status: "pending",
+        ...(params.hashBeforeBroadcast ? { hashBeforeBroadcast: true } : {}),
         ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}),
       };
       conn.spends.push(entry);
-      try {
-        this.save();
-      } catch (err) {
-        conn.spends = prevSpends;
-        throw err;
-      }
       return reservationId;
     });
   }
 
+  /**
+   * Stores the signed block of a reservation. Must succeed before the block is broadcast: it is what
+   * makes an unknown outcome resolvable later. Throws when the connection was revoked meanwhile.
+   */
   public recordPendingBlock(
     connectionId: string,
     reservationId: string,
     hash: string,
-    previous: string
+    previous: string,
+    block?: SignedStateBlock
   ): void {
-    this.withStateFileLock(() => {
-      this.syncFromDisk();
+    this.transact(() => {
       const conn = this.connections.get(connectionId);
-      if (!conn) return;
+      if (!conn) throw new NwcPolicyError("UNAUTHORIZED", "Unknown connection");
+      this.assertActiveAndAllowed(conn, "pay");
       const entry = conn.spends.find((s) => s.id === reservationId && s.status === "pending");
-      if (!entry) return;
+      if (!entry) throw new Error("Reservation no longer exists");
       entry.hash = hash.toUpperCase();
-      if (previous) {
-        entry.previous = previous.toUpperCase();
-      }
-      this.save();
+      entry.previous = previous.toUpperCase();
+      if (block) entry.block = { ...block };
     });
   }
 
@@ -834,24 +812,22 @@ export class NwcPolicyStore {
   }
 
   public commitSpend(connectionId: string, reservationId: string, hash: string): void {
-    this.withStateFileLock(() => {
-      this.syncFromDisk();
+    this.transact(() => {
       const conn = this.connections.get(connectionId);
       if (!conn) return;
       const idx = conn.spends.findIndex((s) => s.id === reservationId);
       if (idx < 0) return;
-
-      const prevSpends = conn.spends.map((s) => ({ ...s }));
-      const prevBuckets = (conn.spentBuckets ?? []).map((b) => ({ ...b }));
-      const prevTotal = conn.spentTotalRaw ?? "0";
-      const prevFolded = conn.foldedIdempotency ? { ...conn.foldedIdempotency } : undefined;
 
       conn.spends[idx] = {
         ...conn.spends[idx],
         status: "committed",
         hash: hash.toUpperCase(),
       };
+      // Only needed while the outcome is unknown.
+      delete conn.spends[idx].block;
 
+      // Fold oldest committed spends into exact persistent buckets/totals so dust payments
+      // can NEVER bypass the rolling budget or drop pending reservations.
       const now = this.nowSeconds();
       const periodSec = BUDGET_PERIOD_SECONDS[conn.budgetPeriod];
       const bucketSize = getBucketSizeSeconds(conn.budgetPeriod);
@@ -915,37 +891,28 @@ export class NwcPolicyStore {
         }
         conn.foldedIdempotency = cleanFolded;
       }
-
-      try {
-        this.save();
-      } catch (err) {
-        conn.spends = prevSpends;
-        conn.spentBuckets = prevBuckets;
-        conn.spentTotalRaw = prevTotal;
-        conn.foldedIdempotency = prevFolded;
-        throw err;
-      }
     });
   }
 
-  public releaseSpend(connectionId: string, reservationId: string): void {
-    this.withStateFileLock(() => {
-      this.syncFromDisk();
+  /** Frees a pending reservation. Returns false when there was nothing to free. */
+  public releaseSpend(
+    connectionId: string,
+    reservationId: string,
+    options: { onlyIfNeverBroadcast?: boolean } = {}
+  ): boolean {
+    return this.transact(() => {
       const conn = this.connections.get(connectionId);
-      if (!conn) return;
-      const prevSpends = conn.spends.slice();
+      if (!conn) return false;
       // NEVER delete an already-committed spend entry.
-      const next = conn.spends.filter(
-        (s) => !(s.id === reservationId && s.status === "pending")
+      const kept = conn.spends.filter(
+        (s) =>
+          s.id !== reservationId ||
+          s.status !== "pending" ||
+          (options.onlyIfNeverBroadcast === true && s.hash !== undefined)
       );
-      if (next.length === conn.spends.length) return;
-      conn.spends = next;
-      try {
-        this.save();
-      } catch (err) {
-        conn.spends = prevSpends;
-        throw err;
-      }
+      const freed = kept.length < conn.spends.length;
+      conn.spends = kept;
+      return freed;
     });
   }
 }
