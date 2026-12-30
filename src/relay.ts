@@ -9,7 +9,7 @@ const DEFAULT_BUFFER_TTL_MS = 60_000;
 const DEFAULT_MAX_BUFFERED_PER_KEY = 16;
 const DEFAULT_MAX_BUFFERED_KEYS = 256;
 const DEFAULT_MAX_TOTAL_BUFFER_BYTES = 8 * 1024 * 1024;
-const DEFAULT_MAX_SUBS_PER_SOCKET = 64;
+const DEFAULT_MAX_SUBS_PER_SOCKET = 256;
 const DEFAULT_MAX_CONNECTIONS = 256;
 const DEFAULT_MAX_CONNECTIONS_PER_IP = 32;
 const DEFAULT_RATE_LIMIT_PER_SEC = 30;
@@ -28,6 +28,10 @@ export interface NwcRelayOptions {
   maxConnections?: number;
   maxConnectionsPerIp?: number;
   rateLimitPerSec?: number;
+  /** Trust X-Forwarded-For when running behind a reverse proxy (default false). */
+  trustProxy?: boolean;
+  /** Explicit Host allowlist when running behind a TLS reverse proxy. */
+  allowedHosts?: string[];
   nowMs?: () => number;
 }
 
@@ -48,16 +52,33 @@ function isLoopbackHostname(hostname: string): boolean {
   return h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1";
 }
 
-function isValidHostHeader(req: IncomingMessage): boolean {
+function isValidHostHeader(
+  req: IncomingMessage,
+  allowedHosts?: Set<string>
+): boolean {
   if (typeof req.headers.host !== "string" || !req.headers.host.trim()) {
     return false;
   }
   try {
-    const reqHostName = new URL(`http://${req.headers.host}`).hostname;
+    const reqHostName = new URL(`http://${req.headers.host}`).hostname.toLowerCase();
+    if (allowedHosts && allowedHosts.size > 0) {
+      return allowedHosts.has(reqHostName) || isLoopbackHostname(reqHostName);
+    }
     return isLoopbackHostname(reqHostName);
   } catch {
     return false;
   }
+}
+
+function getClientIp(req: IncomingMessage, trustProxy: boolean): string {
+  if (trustProxy) {
+    const xff = req.headers["x-forwarded-for"];
+    if (typeof xff === "string" && xff.trim()) {
+      const first = xff.split(",", 1)[0].trim();
+      if (first) return first.toLowerCase();
+    }
+  }
+  return req.socket.remoteAddress ?? "unknown";
 }
 
 function isValidOriginHeaderForLoopback(req: IncomingMessage): boolean {
@@ -87,6 +108,7 @@ interface BufferedEnvelope {
 interface SocketState {
   ip: string;
   subs: Set<string>;
+  subActionsCount: number;
   replayedKeys: Set<string>;
   tokens: number;
   lastRefillMs: number;
@@ -111,6 +133,10 @@ export async function createNwcRelay(
   const maxConnections = options.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
   const maxConnectionsPerIp = options.maxConnectionsPerIp ?? DEFAULT_MAX_CONNECTIONS_PER_IP;
   const rateLimitPerSec = options.rateLimitPerSec ?? DEFAULT_RATE_LIMIT_PER_SEC;
+  const trustProxy = options.trustProxy === true;
+  const allowedHosts = options.allowedHosts
+    ? new Set(options.allowedHosts.map((h) => h.trim().toLowerCase()).filter(Boolean))
+    : undefined;
   const nowMs = options.nowMs ?? (() => Date.now());
   const boundToLoopback = isLoopbackHostname(host);
 
@@ -192,7 +218,7 @@ export async function createNwcRelay(
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("Cache-Control", "no-store");
 
-    if (boundToLoopback && !isValidHostHeader(req)) {
+    if (boundToLoopback && !isValidHostHeader(req, allowedHosts)) {
       res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ error: "Invalid Host header (DNS rebinding protection)" }));
       return;
@@ -236,12 +262,16 @@ export async function createNwcRelay(
       socket.destroy();
       return;
     }
-    if (boundToLoopback && (!isValidHostHeader(req) || !isValidOriginHeaderForLoopback(req))) {
+    if (
+      boundToLoopback &&
+      (!isValidHostHeader(req, allowedHosts) ||
+        (!allowedHosts && !isValidOriginHeaderForLoopback(req)))
+    ) {
       socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }
-    const ip = req.socket.remoteAddress ?? "unknown";
+    const ip = getClientIp(req, trustProxy);
     const ipCount = connectionsByIp.get(ip) ?? 0;
     if (socketStates.size >= maxConnections || ipCount >= maxConnectionsPerIp) {
       socket.write("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
@@ -254,11 +284,12 @@ export async function createNwcRelay(
   });
 
   wss.on("connection", (ws, req) => {
-    const ip = req.socket.remoteAddress ?? "unknown";
+    const ip = getClientIp(req, trustProxy);
     connectionsByIp.set(ip, (connectionsByIp.get(ip) ?? 0) + 1);
     const state: SocketState = {
       ip,
       subs: new Set(),
+      subActionsCount: 0,
       replayedKeys: new Set(),
       tokens: rateLimitPerSec,
       lastRefillMs: nowMs(),
@@ -271,25 +302,39 @@ export async function createNwcRelay(
         return;
       }
       const now = nowMs();
-      if (!consumeToken(state, now)) {
-        sendJsonWs(ws, { type: "error", code: "RATE_LIMITED", message: "Rate limit exceeded" });
-        return;
-      }
 
       let msg: unknown;
       try {
         const text = typeof data === "string" ? data : data.toString("utf8");
         msg = JSON.parse(text);
       } catch {
+        if (!consumeToken(state, now)) {
+          sendJsonWs(ws, { type: "error", code: "RATE_LIMITED", message: "Rate limit exceeded" });
+          return;
+        }
         sendJsonWs(ws, { type: "error", code: "INVALID_JSON", message: "Invalid JSON payload" });
         return;
       }
       if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+        if (!consumeToken(state, now)) {
+          sendJsonWs(ws, { type: "error", code: "RATE_LIMITED", message: "Rate limit exceeded" });
+          return;
+        }
         sendJsonWs(ws, { type: "error", code: "INVALID_MESSAGE", message: "Expected JSON object" });
         return;
       }
 
       const obj = msg as { action?: unknown; pub?: unknown; envelope?: unknown };
+      // Allow initial subscribe bursts up to maxSubsPerSocket so hosts with >30 pairings connect cleanly.
+      const isSubBurst =
+        (obj.action === "subscribe" || obj.action === "unsubscribe") &&
+        state.subActionsCount < maxSubsPerSocket * 2;
+      if (isSubBurst) {
+        state.subActionsCount += 1;
+      } else if (!consumeToken(state, now)) {
+        sendJsonWs(ws, { type: "error", code: "RATE_LIMITED", message: "Rate limit exceeded" });
+        return;
+      }
 
       if (obj.action === "ping") {
         sendJsonWs(ws, { type: "pong" });

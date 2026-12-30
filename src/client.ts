@@ -270,7 +270,9 @@ export class NwcClient {
     amountRaw?: string;
     idempotencyKey?: string;
   }) {
-    return this.request("pay", params);
+    const idempotencyKey =
+      params.idempotencyKey ?? `auto_${randomBytes(16).toString("hex")}`;
+    return this.request("pay", { ...params, idempotencyKey });
   }
 
   public makeInvoice(params?: { amountXno?: string; amountRaw?: string }) {

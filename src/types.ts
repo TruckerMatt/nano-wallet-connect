@@ -114,6 +114,7 @@ export interface ConnectionSpendEntry {
   amountRaw: string;
   status: "pending" | "committed";
   hash?: string;
+  previous?: string;
   idempotencyKey?: string;
 }
 
@@ -188,11 +189,18 @@ export interface NanoSigner {
   }>;
   send(
     params: { to: string; amountRaw: bigint },
-    options?: { assertCanBroadcast?: () => void }
+    options?: {
+      assertCanBroadcast?: () => void;
+      onSignedBlock?: (hash: string, previous: string) => void;
+    }
   ): Promise<{
     hash: string;
     amountRaw: string;
     amountXno: string;
     to: string;
   }>;
+  checkBlockStatus?(
+    expectedHash: string,
+    previousFrontier?: string
+  ): Promise<"confirmed" | "rejected" | "unknown">;
 }

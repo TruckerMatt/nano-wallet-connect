@@ -175,5 +175,36 @@ describe("NwcPolicyStore", () => {
     expect(store.get(conn.connectionId)!.revoked).toBe(true);
     const afterSave = new NwcPolicyStore({ stateFile, nowSeconds: () => nowSec + 1 });
     expect(afterSave.get(conn.connectionId)!.revoked).toBe(true);
+
+    // 4. Two-daemon budget & sticky revoke stress check on shared state file
+    const w2 = generateX25519KeyPair();
+    const c2 = generateX25519KeyPair();
+    const daemonA = new NwcPolicyStore({ stateFile, nowSeconds: () => nowSec + 2 });
+    const daemonB = new NwcPolicyStore({ stateFile, nowSeconds: () => nowSec + 2 });
+    const shared = daemonA.addConnection({
+      walletPubHex: w2.publicKeyHex,
+      walletPrivHex: w2.privateKeyHex,
+      clientPubHex: c2.publicKeyHex,
+      relayUrl: "ws://127.0.0.1:4040",
+      methods: ["pay"],
+      maxPerTxRaw: xnoToRaw("0.01"),
+      budgetRaw: xnoToRaw("0.01"),
+      budgetPeriod: "day",
+    });
+    // daemonA reserves 0.01 XNO (exhausts 0.01 XNO budget)
+    daemonA.reserveSpend(shared.connectionId, { to: RECIPIENT_A, amountRaw: xnoToRaw("0.01") });
+    // daemonB MUST see daemonA's reservation and reject a second 0.01 XNO spend!
+    expect(() =>
+      daemonB.reserveSpend(shared.connectionId, { to: RECIPIENT_A, amountRaw: xnoToRaw("0.01") })
+    ).toThrow(/budget/i);
+
+    // daemonB revokes; daemonA calling save() / checkAndRecordRequestId() MUST NEVER undo revoke!
+    daemonB.revoke(shared.connectionId);
+    for (let i = 0; i < 20; i++) {
+      daemonA.checkAndRecordRequestId(shared.connectionId, `after_rev_${i}`, nowSec + 2);
+      expect(daemonA.get(shared.connectionId)!.revoked).toBe(true);
+    }
+    const finalReload = new NwcPolicyStore({ stateFile, nowSeconds: () => nowSec + 2 });
+    expect(finalReload.get(shared.connectionId)!.revoked).toBe(true);
   });
 });

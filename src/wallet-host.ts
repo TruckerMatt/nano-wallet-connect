@@ -174,6 +174,41 @@ export class NwcWalletHost {
     };
   }
 
+  public async reconcilePendingSpends(connectionId?: string): Promise<{
+    confirmed: number;
+    released: number;
+    stillPending: number;
+  }> {
+    if (!this.signer.checkBlockStatus) {
+      return {
+        confirmed: 0,
+        released: 0,
+        stillPending: this.policy.listPendingSpends(connectionId).length,
+      };
+    }
+    let confirmed = 0;
+    let released = 0;
+    let stillPending = 0;
+    const pending = this.policy.listPendingSpends(connectionId);
+    for (const item of pending) {
+      if (!item.entry.hash) {
+        stillPending++;
+        continue;
+      }
+      const status = await this.signer.checkBlockStatus(item.entry.hash, item.entry.previous);
+      if (status === "confirmed") {
+        this.policy.commitSpend(item.connectionId, item.entry.id, item.entry.hash);
+        confirmed++;
+      } else if (status === "rejected") {
+        this.policy.releaseSpend(item.connectionId, item.entry.id);
+        released++;
+      } else {
+        stillPending++;
+      }
+    }
+    return { confirmed, released, stillPending };
+  }
+
   public revokeConnection(connectionId: string): PublicConnectionInfo | undefined {
     const conn = this.policy.revoke(connectionId);
     if (!conn) return undefined;
@@ -559,6 +594,9 @@ export class NwcWalletHost {
               assertCanBroadcast: () => {
                 this.policy.syncFromDisk();
                 this.policy.assertActiveAndAllowed(conn, "pay");
+              },
+              onSignedBlock: (hash, previous) => {
+                this.policy.recordPendingBlock(conn.connectionId, reservationId, hash, previous);
               },
             }
           );

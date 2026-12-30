@@ -38,6 +38,13 @@ const MAX_SPENDS_PER_CONN = 500;
 const MAX_FOLDED_IDEMPOTENCY = 1000;
 const MAX_PENDING_SPENDS = 100;
 const DEFAULT_MAX_CLOCK_SKEW_SEC = 120;
+const LOCK_STALE_MS = 30_000;
+const LOCK_WAIT_MS = 5_000;
+const WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(WAIT_BUF, 0, 0, ms);
+}
 
 function getBucketSizeSeconds(period: BudgetPeriod): number | null {
   if (period === "total") return null;
@@ -274,10 +281,125 @@ export class NwcPolicyStore {
     this.lastLoadedSig = result.sig;
   }
 
+  private lockDepth = 0;
+
+  private withStateFileLock<T>(fn: () => T): T {
+    if (!this.stateFile || this.lockDepth > 0) {
+      return fn();
+    }
+    mkdirSync(dirname(this.stateFile), { recursive: true, mode: 0o700 });
+    const lockPath = `${this.stateFile}.lock`;
+    const deadline = Date.now() + LOCK_WAIT_MS;
+    let lockFd: number | undefined;
+
+    while (lockFd === undefined) {
+      try {
+        lockFd = openSync(lockPath, "wx", 0o600);
+        writeFileSync(lockFd, `${process.pid}:${Date.now()}`, "utf8");
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== "EEXIST") throw err;
+        try {
+          const st = statSync(lockPath);
+          if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+            unlinkSync(lockPath);
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error("Timed out acquiring NWC state file lock");
+        }
+        sleepSyncMs(5);
+      }
+    }
+
+    this.lockDepth += 1;
+    try {
+      return fn();
+    } finally {
+      this.lockDepth -= 1;
+      try {
+        closeSync(lockFd);
+      } catch {
+        // Ignore
+      }
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  private mergeConnectionFromDisk(existing: ConnectionPolicy, disk: ConnectionPolicy): void {
+    // Revocation is strictly sticky and can NEVER be undone by a concurrent write!
+    if (disk.revoked) {
+      existing.revoked = true;
+    }
+
+    // Merge spends monotonically by id (committed beats pending; never drop disk spends).
+    const spendMap = new Map<string, ConnectionSpendEntry>();
+    for (const s of existing.spends) spendMap.set(s.id, { ...s });
+    for (const s of disk.spends) {
+      const cur = spendMap.get(s.id);
+      if (!cur) {
+        spendMap.set(s.id, { ...s });
+      } else if (cur.status !== "committed" && s.status === "committed") {
+        spendMap.set(s.id, { ...s });
+      } else if (!cur.hash && s.hash) {
+        spendMap.set(s.id, { ...cur, hash: s.hash, previous: cur.previous ?? s.previous });
+      }
+    }
+    existing.spends = Array.from(spendMap.values()).sort((a, b) => a.ts - b.ts);
+
+    // Merge spentBuckets conservatively (max per bucketStart).
+    const bucketMap = new Map<number, bigint>();
+    for (const b of existing.spentBuckets ?? []) {
+      const cur = bucketMap.get(b.bucketStart) ?? 0n;
+      const val = BigInt(b.amountRaw);
+      bucketMap.set(b.bucketStart, val > cur ? val : cur);
+    }
+    for (const b of disk.spentBuckets ?? []) {
+      const cur = bucketMap.get(b.bucketStart) ?? 0n;
+      const val = BigInt(b.amountRaw);
+      bucketMap.set(b.bucketStart, val > cur ? val : cur);
+    }
+    existing.spentBuckets = Array.from(bucketMap.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([bucketStart, amt]) => ({ bucketStart, amountRaw: amt.toString() }));
+
+    const curTotal = BigInt(existing.spentTotalRaw ?? "0");
+    const diskTotal = BigInt(disk.spentTotalRaw ?? "0");
+    existing.spentTotalRaw = (diskTotal > curTotal ? diskTotal : curTotal).toString();
+
+    if (disk.foldedIdempotency) {
+      const cleanFolded = Object.create(null) as Record<
+        string,
+        { to: string; amountRaw: string; hash: string }
+      >;
+      for (const [k, v] of Object.entries(existing.foldedIdempotency ?? {})) {
+        if (k !== "__proto__" && k !== "constructor" && k !== "prototype") cleanFolded[k] = v;
+      }
+      for (const [k, v] of Object.entries(disk.foldedIdempotency)) {
+        if (k !== "__proto__" && k !== "constructor" && k !== "prototype") cleanFolded[k] = v;
+      }
+      existing.foldedIdempotency = cleanFolded;
+    }
+
+    // Union seenIds so concurrent daemons never accept replayed request IDs.
+    const seenMap = new Map<string, number>();
+    for (const e of existing.seenIds) seenMap.set(e.id, Math.max(seenMap.get(e.id) ?? 0, e.ts));
+    for (const e of disk.seenIds) seenMap.set(e.id, Math.max(seenMap.get(e.id) ?? 0, e.ts));
+    existing.seenIds = Array.from(seenMap.entries())
+      .sort((a, b) => a[1] - b[1])
+      .map(([id, ts]) => ({ id, ts }));
+  }
+
   /**
-   * Merges external revocations and newly paired connections from disk so a separate
-   * `nano-nwc revoke` or `nano-nwc pair` CLI run cannot be silently overwritten by a live daemon.
-   * Uses `mtimeMs:size:ino` so same-millisecond atomic renames on Windows NTFS are detected.
+   * Monotonically merges external revocations, spends, and newly paired connections from disk
+   * so concurrent daemons or CLI runs cannot undo revocations or bypass budgets.
    */
   public syncFromDisk(): string[] {
     if (!this.stateFile || !existsSync(this.stateFile)) return [];
@@ -293,8 +415,8 @@ export class NwcPolicyStore {
         this.connections.set(diskConn.connectionId, diskConn);
         this.byWalletPub.set(diskConn.walletPubHex, diskConn.connectionId);
         newlyAddedIds.push(diskConn.connectionId);
-      } else if (diskConn.revoked && !existing.revoked) {
-        existing.revoked = true;
+      } else {
+        this.mergeConnectionFromDisk(existing, diskConn);
       }
     }
     this.lastLoadedSig = disk.sig;
@@ -303,38 +425,40 @@ export class NwcPolicyStore {
 
   public save(): void {
     if (!this.stateFile) return;
-    // Never overwrite an external CLI revocation on save.
-    this.syncFromDisk();
-    mkdirSync(dirname(this.stateFile), { recursive: true, mode: 0o700 });
-    const payload: SerializedNwcState = {
-      version: 1,
-      connections: Array.from(this.connections.values()),
-    };
-    const tmp = `${this.stateFile}.tmp-${randomBytes(8).toString("hex")}`;
-    let fd: number | undefined;
-    try {
-      fd = openSync(tmp, "wx", 0o600);
-      writeFileSync(fd, JSON.stringify(payload, null, 2), { encoding: "utf8" });
-      fsyncSync(fd);
-      closeSync(fd);
-      fd = undefined;
-      renameSync(tmp, this.stateFile);
-      this.lastLoadedSig = NwcPolicyStore.fileSig(this.stateFile);
-    } catch (err) {
-      if (fd !== undefined) {
-        try {
-          closeSync(fd);
-        } catch {
-          // Ignore close failure
-        }
-      }
+    this.withStateFileLock(() => {
+      // Never overwrite an external CLI revocation or concurrent daemon spend on save.
+      this.syncFromDisk();
+      mkdirSync(dirname(this.stateFile!), { recursive: true, mode: 0o700 });
+      const payload: SerializedNwcState = {
+        version: 1,
+        connections: Array.from(this.connections.values()),
+      };
+      const tmp = `${this.stateFile}.tmp-${randomBytes(8).toString("hex")}`;
+      let fd: number | undefined;
       try {
-        unlinkSync(tmp);
-      } catch {
-        // Ignore cleanup failure
+        fd = openSync(tmp, "wx", 0o600);
+        writeFileSync(fd, JSON.stringify(payload, null, 2), { encoding: "utf8" });
+        fsyncSync(fd);
+        closeSync(fd);
+        fd = undefined;
+        renameSync(tmp, this.stateFile!);
+        this.lastLoadedSig = NwcPolicyStore.fileSig(this.stateFile!);
+      } catch (err) {
+        if (fd !== undefined) {
+          try {
+            closeSync(fd);
+          } catch {
+            // Ignore close failure
+          }
+        }
+        try {
+          unlinkSync(tmp);
+        } catch {
+          // Ignore cleanup failure
+        }
+        throw err;
       }
-      throw err;
-    }
+    });
   }
 
   public withConnectionLock<T>(connectionId: string, fn: () => Promise<T>): Promise<T> {
@@ -392,6 +516,9 @@ export class NwcPolicyStore {
     }
     if (this.byWalletPub.has(walletPubHex)) {
       throw new Error("Connection walletPubHex already exists");
+    }
+    if (input.allowedRecipients !== undefined && input.allowedRecipients.length === 0) {
+      throw new Error("allowedRecipients cannot be empty; omit it to allow any recipient");
     }
     const allowedRecipients = input.allowedRecipients?.map((addr) => {
       if (!isValidNanoAddress(addr)) throw new Error(`Invalid allowed recipient address: ${addr}`);
@@ -451,17 +578,20 @@ export class NwcPolicyStore {
   }
 
   public revoke(connectionId: string): ConnectionPolicy | undefined {
-    const conn = this.connections.get(connectionId);
-    if (!conn) return undefined;
-    const prev = conn.revoked;
-    conn.revoked = true;
-    try {
-      this.save();
-    } catch (err) {
-      conn.revoked = prev;
-      throw err;
-    }
-    return conn;
+    return this.withStateFileLock(() => {
+      this.syncFromDisk();
+      const conn = this.connections.get(connectionId);
+      if (!conn) return undefined;
+      const prev = conn.revoked;
+      conn.revoked = true;
+      try {
+        this.save();
+      } catch (err) {
+        conn.revoked = prev;
+        throw err;
+      }
+      return conn;
+    });
   }
 
   public getSpentInWindowRaw(conn: ConnectionPolicy, now = this.nowSeconds()): bigint {
@@ -538,36 +668,39 @@ export class NwcPolicyStore {
     ts: number,
     maxClockSkewSec = DEFAULT_MAX_CLOCK_SKEW_SEC
   ): void {
-    const conn = this.connections.get(connectionId);
-    if (!conn) throw new NwcPolicyError("UNAUTHORIZED", "Unknown connection");
-    const now = this.nowSeconds();
-    if (Math.abs(now - ts) > maxClockSkewSec) {
-      throw new NwcPolicyError(
-        "REPLAY_DETECTED",
-        "Request timestamp outside allowed clock-skew window"
-      );
-    }
-    const prevSeen = conn.seenIds.slice();
-    // Never evict active-window entries; fail closed if capped within the skew window.
-    const cutoff = now - Math.max(maxClockSkewSec * 2, 300);
-    const activeSeen = conn.seenIds.filter((e) => e.ts >= cutoff);
-    if (activeSeen.some((e) => e.id === reqId)) {
-      throw new NwcPolicyError("REPLAY_DETECTED", "Duplicate request id rejected");
-    }
-    if (activeSeen.length >= MAX_SEEN_IDS) {
-      throw new NwcPolicyError(
-        "RATE_LIMITED",
-        "Replay window capacity reached; retry shortly"
-      );
-    }
-    activeSeen.push({ id: reqId, ts });
-    conn.seenIds = activeSeen;
-    try {
-      this.save();
-    } catch (err) {
-      conn.seenIds = prevSeen;
-      throw err;
-    }
+    this.withStateFileLock(() => {
+      this.syncFromDisk();
+      const conn = this.connections.get(connectionId);
+      if (!conn) throw new NwcPolicyError("UNAUTHORIZED", "Unknown connection");
+      const now = this.nowSeconds();
+      if (Math.abs(now - ts) > maxClockSkewSec) {
+        throw new NwcPolicyError(
+          "REPLAY_DETECTED",
+          "Request timestamp outside allowed clock-skew window"
+        );
+      }
+      const prevSeen = conn.seenIds.slice();
+      // Never evict active-window entries; fail closed if capped within the skew window.
+      const cutoff = now - Math.max(maxClockSkewSec * 2, 300);
+      const activeSeen = conn.seenIds.filter((e) => e.ts >= cutoff);
+      if (activeSeen.some((e) => e.id === reqId)) {
+        throw new NwcPolicyError("REPLAY_DETECTED", "Duplicate request id rejected");
+      }
+      if (activeSeen.length >= MAX_SEEN_IDS) {
+        throw new NwcPolicyError(
+          "RATE_LIMITED",
+          "Replay window capacity reached; retry shortly"
+        );
+      }
+      activeSeen.push({ id: reqId, ts });
+      conn.seenIds = activeSeen;
+      try {
+        this.save();
+      } catch (err) {
+        conn.seenIds = prevSeen;
+        throw err;
+      }
+    });
   }
 
   public findByIdempotencyKey(
@@ -597,180 +730,222 @@ export class NwcPolicyStore {
     connectionId: string,
     params: { to: string; amountRaw: bigint; idempotencyKey?: string }
   ): string {
-    const conn = this.connections.get(connectionId);
-    if (!conn) throw new NwcPolicyError("UNAUTHORIZED", "Unknown connection");
-    this.assertActiveAndAllowed(conn, "pay");
+    return this.withStateFileLock(() => {
+      this.syncFromDisk();
+      const conn = this.connections.get(connectionId);
+      if (!conn) throw new NwcPolicyError("UNAUTHORIZED", "Unknown connection");
+      this.assertActiveAndAllowed(conn, "pay");
 
-    if (!isValidNanoAddress(params.to)) {
-      throw new NwcPolicyError("INVALID_PARAMS", "Invalid recipient Nano address");
-    }
-    const dest = normalizeNanoAddress(params.to);
-    if (params.amountRaw <= 0n) {
-      throw new NwcPolicyError("INVALID_PARAMS", "Payment amount must be greater than zero");
-    }
-    const maxPerTx = BigInt(conn.maxPerTxRaw);
-    if (params.amountRaw > maxPerTx) {
-      throw new NwcPolicyError(
-        "QUOTA_EXCEEDED",
-        `Amount ${rawToXno(params.amountRaw)} XNO exceeds per-tx cap of ${rawToXno(maxPerTx)} XNO`
-      );
-    }
-    if (conn.allowedRecipients && conn.allowedRecipients.length > 0) {
-      if (!conn.allowedRecipients.includes(dest)) {
+      if (!isValidNanoAddress(params.to)) {
+        throw new NwcPolicyError("INVALID_PARAMS", "Invalid recipient Nano address");
+      }
+      const dest = normalizeNanoAddress(params.to);
+      if (params.amountRaw <= 0n) {
+        throw new NwcPolicyError("INVALID_PARAMS", "Payment amount must be greater than zero");
+      }
+      const maxPerTx = BigInt(conn.maxPerTxRaw);
+      if (params.amountRaw > maxPerTx) {
         throw new NwcPolicyError(
-          "RECIPIENT_NOT_ALLOWED",
-          `Recipient ${dest} is not in connection allowlist`
+          "QUOTA_EXCEEDED",
+          `Amount ${rawToXno(params.amountRaw)} XNO exceeds per-tx cap of ${rawToXno(maxPerTx)} XNO`
         );
       }
-    }
+      if (conn.allowedRecipients && conn.allowedRecipients.length > 0) {
+        if (!conn.allowedRecipients.includes(dest)) {
+          throw new NwcPolicyError(
+            "RECIPIENT_NOT_ALLOWED",
+            `Recipient ${dest} is not in connection allowlist`
+          );
+        }
+      }
 
-    const pendingCount = conn.spends.filter((s) => s.status === "pending").length;
-    if (pendingCount >= MAX_PENDING_SPENDS) {
-      throw new NwcPolicyError(
-        "RATE_LIMITED",
-        "Too many pending/ambiguous spends awaiting reconciliation"
-      );
-    }
+      const pendingCount = conn.spends.filter((s) => s.status === "pending").length;
+      if (pendingCount >= MAX_PENDING_SPENDS) {
+        throw new NwcPolicyError(
+          "RATE_LIMITED",
+          "Too many pending/ambiguous spends awaiting reconciliation"
+        );
+      }
 
-    const now = this.nowSeconds();
-    const spent = this.getSpentInWindowRaw(conn, now);
-    const budget = BigInt(conn.budgetRaw);
-    if (spent + params.amountRaw > budget) {
-      throw new NwcPolicyError(
-        "QUOTA_EXCEEDED",
-        `Payment exceeds remaining ${conn.budgetPeriod} budget (${rawToXno(budget > spent ? budget - spent : 0n)} XNO left)`
-      );
-    }
+      const now = this.nowSeconds();
+      const spent = this.getSpentInWindowRaw(conn, now);
+      const budget = BigInt(conn.budgetRaw);
+      if (spent + params.amountRaw > budget) {
+        throw new NwcPolicyError(
+          "QUOTA_EXCEEDED",
+          `Payment exceeds remaining ${conn.budgetPeriod} budget (${rawToXno(budget > spent ? budget - spent : 0n)} XNO left)`
+        );
+      }
 
-    const prevSpends = conn.spends.slice();
-    const reservationId = `res_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
-    const entry: ConnectionSpendEntry = {
-      id: reservationId,
-      ts: now,
-      to: dest,
-      amountRaw: params.amountRaw.toString(),
-      status: "pending",
-      ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}),
-    };
-    conn.spends.push(entry);
-    try {
+      const prevSpends = conn.spends.slice();
+      const reservationId = `res_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+      const entry: ConnectionSpendEntry = {
+        id: reservationId,
+        ts: now,
+        to: dest,
+        amountRaw: params.amountRaw.toString(),
+        status: "pending",
+        ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}),
+      };
+      conn.spends.push(entry);
+      try {
+        this.save();
+      } catch (err) {
+        conn.spends = prevSpends;
+        throw err;
+      }
+      return reservationId;
+    });
+  }
+
+  public recordPendingBlock(
+    connectionId: string,
+    reservationId: string,
+    hash: string,
+    previous: string
+  ): void {
+    this.withStateFileLock(() => {
+      this.syncFromDisk();
+      const conn = this.connections.get(connectionId);
+      if (!conn) return;
+      const entry = conn.spends.find((s) => s.id === reservationId && s.status === "pending");
+      if (!entry) return;
+      entry.hash = hash.toUpperCase();
+      if (previous) {
+        entry.previous = previous.toUpperCase();
+      }
       this.save();
-    } catch (err) {
-      conn.spends = prevSpends;
-      throw err;
+    });
+  }
+
+  public listPendingSpends(connectionId?: string): Array<{ connectionId: string; entry: ConnectionSpendEntry }> {
+    const out: Array<{ connectionId: string; entry: ConnectionSpendEntry }> = [];
+    const targets = connectionId
+      ? [this.connections.get(connectionId)].filter((c): c is ConnectionPolicy => Boolean(c))
+      : Array.from(this.connections.values());
+    for (const c of targets) {
+      for (const s of c.spends) {
+        if (s.status === "pending") {
+          out.push({ connectionId: c.connectionId, entry: { ...s } });
+        }
+      }
     }
-    return reservationId;
+    return out;
   }
 
   public commitSpend(connectionId: string, reservationId: string, hash: string): void {
-    const conn = this.connections.get(connectionId);
-    if (!conn) return;
-    const idx = conn.spends.findIndex((s) => s.id === reservationId);
-    if (idx < 0) return;
+    this.withStateFileLock(() => {
+      this.syncFromDisk();
+      const conn = this.connections.get(connectionId);
+      if (!conn) return;
+      const idx = conn.spends.findIndex((s) => s.id === reservationId);
+      if (idx < 0) return;
 
-    const prevSpends = conn.spends.map((s) => ({ ...s }));
-    const prevBuckets = (conn.spentBuckets ?? []).map((b) => ({ ...b }));
-    const prevTotal = conn.spentTotalRaw ?? "0";
-    const prevFolded = conn.foldedIdempotency ? { ...conn.foldedIdempotency } : undefined;
+      const prevSpends = conn.spends.map((s) => ({ ...s }));
+      const prevBuckets = (conn.spentBuckets ?? []).map((b) => ({ ...b }));
+      const prevTotal = conn.spentTotalRaw ?? "0";
+      const prevFolded = conn.foldedIdempotency ? { ...conn.foldedIdempotency } : undefined;
 
-    conn.spends[idx] = {
-      ...conn.spends[idx],
-      status: "committed",
-      hash: hash.toUpperCase(),
-    };
+      conn.spends[idx] = {
+        ...conn.spends[idx],
+        status: "committed",
+        hash: hash.toUpperCase(),
+      };
 
-    // Fold oldest committed spends into exact persistent buckets/totals so dust payments
-    // can NEVER bypass the rolling budget or drop pending reservations.
-    const now = this.nowSeconds();
-    const periodSec = BUDGET_PERIOD_SECONDS[conn.budgetPeriod];
-    const bucketSize = getBucketSizeSeconds(conn.budgetPeriod);
+      const now = this.nowSeconds();
+      const periodSec = BUDGET_PERIOD_SECONDS[conn.budgetPeriod];
+      const bucketSize = getBucketSizeSeconds(conn.budgetPeriod);
 
-    const pending: ConnectionSpendEntry[] = [];
-    const committed: ConnectionSpendEntry[] = [];
-    for (const s of conn.spends) {
-      if (s.status === "pending") pending.push(s);
-      else committed.push(s);
-    }
-
-    let spentTotal = BigInt(conn.spentTotalRaw ?? "0");
-    const bucketMap = new Map<number, bigint>();
-    for (const b of conn.spentBuckets ?? []) {
-      if (periodSec !== null && bucketSize !== null && b.bucketStart + bucketSize < now - periodSec) {
-        continue;
+      const pending: ConnectionSpendEntry[] = [];
+      const committed: ConnectionSpendEntry[] = [];
+      for (const s of conn.spends) {
+        if (s.status === "pending") pending.push(s);
+        else committed.push(s);
       }
-      bucketMap.set(b.bucketStart, (bucketMap.get(b.bucketStart) ?? 0n) + BigInt(b.amountRaw));
-    }
 
-    const foldedMap = new Map<string, { to: string; amountRaw: string; hash: string }>(
-      Object.entries(conn.foldedIdempotency ?? {})
-    );
+      let spentTotal = BigInt(conn.spentTotalRaw ?? "0");
+      const bucketMap = new Map<number, bigint>();
+      for (const b of conn.spentBuckets ?? []) {
+        if (periodSec !== null && bucketSize !== null && b.bucketStart + bucketSize < now - periodSec) {
+          continue;
+        }
+        bucketMap.set(b.bucketStart, (bucketMap.get(b.bucketStart) ?? 0n) + BigInt(b.amountRaw));
+      }
 
-    if (committed.length > MAX_SPENDS_PER_CONN) {
-      const overflowCount = committed.length - MAX_SPENDS_PER_CONN;
-      const toFold = committed.splice(0, overflowCount);
-      for (const s of toFold) {
-        if (s.idempotencyKey && s.hash) {
-          foldedMap.set(s.idempotencyKey, { to: s.to, amountRaw: s.amountRaw, hash: s.hash });
-          if (foldedMap.size > MAX_FOLDED_IDEMPOTENCY) {
-            const oldestKey = foldedMap.keys().next().value;
-            if (oldestKey !== undefined) foldedMap.delete(oldestKey);
+      const foldedMap = new Map<string, { to: string; amountRaw: string; hash: string }>(
+        Object.entries(conn.foldedIdempotency ?? {})
+      );
+
+      if (committed.length > MAX_SPENDS_PER_CONN) {
+        const overflowCount = committed.length - MAX_SPENDS_PER_CONN;
+        const toFold = committed.splice(0, overflowCount);
+        for (const s of toFold) {
+          if (s.idempotencyKey && s.hash) {
+            foldedMap.set(s.idempotencyKey, { to: s.to, amountRaw: s.amountRaw, hash: s.hash });
+            if (foldedMap.size > MAX_FOLDED_IDEMPOTENCY) {
+              const oldestKey = foldedMap.keys().next().value;
+              if (oldestKey !== undefined) foldedMap.delete(oldestKey);
+            }
+          }
+          if (periodSec === null || bucketSize === null) {
+            spentTotal += BigInt(s.amountRaw);
+          } else if (s.ts >= now - periodSec - bucketSize) {
+            const bStart = Math.floor(s.ts / bucketSize) * bucketSize;
+            bucketMap.set(bStart, (bucketMap.get(bStart) ?? 0n) + BigInt(s.amountRaw));
           }
         }
-        if (periodSec === null || bucketSize === null) {
-          spentTotal += BigInt(s.amountRaw);
-        } else if (s.ts >= now - periodSec - bucketSize) {
-          const bStart = Math.floor(s.ts / bucketSize) * bucketSize;
-          bucketMap.set(bStart, (bucketMap.get(bStart) ?? 0n) + BigInt(s.amountRaw));
-        }
       }
-    }
 
-    const nextBuckets: SpentBucketEntry[] = Array.from(bucketMap.entries())
-      .sort((a, b) => a[0] - b[0])
-      .map(([bucketStart, amt]) => ({ bucketStart, amountRaw: amt.toString() }));
+      const nextBuckets: SpentBucketEntry[] = Array.from(bucketMap.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([bucketStart, amt]) => ({ bucketStart, amountRaw: amt.toString() }));
 
-    conn.spends = [...committed, ...pending].sort((a, b) => a.ts - b.ts);
-    conn.spentBuckets = nextBuckets;
-    conn.spentTotalRaw = spentTotal.toString();
-    if (foldedMap.size > 0) {
-      const cleanFolded = Object.create(null) as Record<
-        string,
-        { to: string; amountRaw: string; hash: string }
-      >;
-      for (const [k, v] of foldedMap.entries()) {
-        if (k !== "__proto__" && k !== "constructor" && k !== "prototype") {
-          cleanFolded[k] = v;
+      conn.spends = [...committed, ...pending].sort((a, b) => a.ts - b.ts);
+      conn.spentBuckets = nextBuckets;
+      conn.spentTotalRaw = spentTotal.toString();
+      if (foldedMap.size > 0) {
+        const cleanFolded = Object.create(null) as Record<
+          string,
+          { to: string; amountRaw: string; hash: string }
+        >;
+        for (const [k, v] of foldedMap.entries()) {
+          if (k !== "__proto__" && k !== "constructor" && k !== "prototype") {
+            cleanFolded[k] = v;
+          }
         }
+        conn.foldedIdempotency = cleanFolded;
       }
-      conn.foldedIdempotency = cleanFolded;
-    }
 
-    try {
-      this.save();
-    } catch (err) {
-      conn.spends = prevSpends;
-      conn.spentBuckets = prevBuckets;
-      conn.spentTotalRaw = prevTotal;
-      conn.foldedIdempotency = prevFolded;
-      throw err;
-    }
+      try {
+        this.save();
+      } catch (err) {
+        conn.spends = prevSpends;
+        conn.spentBuckets = prevBuckets;
+        conn.spentTotalRaw = prevTotal;
+        conn.foldedIdempotency = prevFolded;
+        throw err;
+      }
+    });
   }
 
   public releaseSpend(connectionId: string, reservationId: string): void {
-    const conn = this.connections.get(connectionId);
-    if (!conn) return;
-    const prevSpends = conn.spends.slice();
-    // NEVER delete an already-committed spend entry.
-    const next = conn.spends.filter(
-      (s) => !(s.id === reservationId && s.status === "pending")
-    );
-    if (next.length === conn.spends.length) return;
-    conn.spends = next;
-    try {
-      this.save();
-    } catch (err) {
-      conn.spends = prevSpends;
-      throw err;
-    }
+    this.withStateFileLock(() => {
+      this.syncFromDisk();
+      const conn = this.connections.get(connectionId);
+      if (!conn) return;
+      const prevSpends = conn.spends.slice();
+      // NEVER delete an already-committed spend entry.
+      const next = conn.spends.filter(
+        (s) => !(s.id === reservationId && s.status === "pending")
+      );
+      if (next.length === conn.spends.length) return;
+      conn.spends = next;
+      try {
+        this.save();
+      } catch (err) {
+        conn.spends = prevSpends;
+        throw err;
+      }
+    });
   }
 }

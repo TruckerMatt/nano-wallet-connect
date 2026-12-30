@@ -13,6 +13,8 @@ import {
 } from "./types";
 
 const DEV_POW_THRESHOLD = 0xfff0000000000000n;
+const ZERO_HASH = "0".repeat(64);
+const UINT128_MAX = (1n << 128n) - 1n;
 const MAX_RPC_RESPONSE_BYTES = 1024 * 1024;
 const RETRIABLE_RPC_RE =
   /rate.?limit|too many|disabled|not allowed|not supported|unavailable|timeout|timed out|overloaded|connection error/i;
@@ -261,6 +263,102 @@ export class NanoRpcSigner implements NanoSigner {
     throw new Error("work_generate failed on configured RPC/work endpoints");
   }
 
+  private parseAndVerifyOwnStateBlock(
+    rawContents: unknown,
+    expectedHash: string
+  ): { balanceRaw: bigint; representative: string; previous: string; account: string } | null {
+    let parsed: unknown = rawContents;
+    if (typeof rawContents === "string") {
+      try {
+        parsed = JSON.parse(rawContents);
+      } catch {
+        return null;
+      }
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const b = parsed as Record<string, unknown>;
+    if (
+      b.type !== "state" ||
+      typeof b.account !== "string" ||
+      !isValidNanoAddress(b.account) ||
+      typeof b.previous !== "string" ||
+      !HEX_64_RE.test(b.previous) ||
+      typeof b.representative !== "string" ||
+      !isValidNanoAddress(b.representative) ||
+      typeof b.balance !== "string" ||
+      !UINT_RE.test(b.balance) ||
+      typeof b.link !== "string" ||
+      typeof b.signature !== "string" ||
+      !HEX_128_RE.test(b.signature)
+    ) {
+      return null;
+    }
+    const bal = BigInt(b.balance);
+    if (bal < 0n || bal > UINT128_MAX) return null;
+    const account = normalizeNanoAddress(b.account);
+    if (account !== this.address) return null;
+    const rep = normalizeNanoAddress(b.representative);
+    let linkHex: string;
+    if (HEX_64_RE.test(b.link)) {
+      linkHex = b.link.toUpperCase();
+    } else if (isValidNanoAddress(b.link)) {
+      linkHex = tools.addressToPublicKey(normalizeNanoAddress(b.link)).toUpperCase();
+    } else {
+      return null;
+    }
+    const canonical = {
+      type: "state" as const,
+      account,
+      previous: b.previous.toUpperCase(),
+      representative: rep,
+      balance: b.balance,
+      link: linkHex,
+      signature: b.signature.toUpperCase(),
+      work: typeof b.work === "string" ? b.work.toUpperCase() : "",
+    };
+    const computedHash = computeStateBlockHash(canonical);
+    if (!computedHash || computedHash !== expectedHash.toUpperCase()) return null;
+    const pubKey = tools.addressToPublicKey(this.address);
+    if (!tools.verifyBlock(pubKey, canonical)) return null;
+    return {
+      balanceRaw: bal,
+      representative: rep,
+      previous: canonical.previous,
+      account,
+    };
+  }
+
+  private async verifyFrontierBlock(
+    frontier: string,
+    preferredUrl?: string
+  ): Promise<{ balanceRaw: bigint; representative: string }> {
+    if (!HEX_64_RE.test(frontier) || frontier.toUpperCase() === ZERO_HASH) {
+      throw new Error("Account has invalid or missing frontier");
+    }
+    const { data } = await this.postRpc(
+      this.rpcUrls,
+      {
+        action: "block_info",
+        json_block: "true",
+        hash: frontier.toUpperCase(),
+      },
+      preferredUrl
+    );
+    if (typeof data.error === "string") {
+      throw new Error(`Failed to verify frontier block: ${data.error}`);
+    }
+    const verified = this.parseAndVerifyOwnStateBlock(data.contents, frontier);
+    if (!verified) {
+      throw new Error(
+        `RPC frontier block ${frontier.toUpperCase()} failed local hash/signature verification`
+      );
+    }
+    return {
+      balanceRaw: verified.balanceRaw,
+      representative: verified.representative,
+    };
+  }
+
   private async verifyBlockOnChain(expectedHash: string, preferredUrl?: string): Promise<boolean> {
     try {
       const { data } = await this.postRpc(
@@ -273,16 +371,43 @@ export class NanoRpcSigner implements NanoSigner {
         preferredUrl
       );
       if (typeof data.error === "string") return false;
-      const blk = data.contents as { account?: unknown } | undefined;
-      return (
-        typeof data.block_account === "string" &&
-        normalizeNanoAddress(data.block_account) === this.address
-      ) || (
-        typeof blk?.account === "string" &&
-        normalizeNanoAddress(blk.account) === this.address
-      );
+      return this.parseAndVerifyOwnStateBlock(data.contents, expectedHash) !== null;
     } catch {
       return false;
+    }
+  }
+
+  public async checkBlockStatus(
+    expectedHash: string,
+    previousFrontier?: string
+  ): Promise<"confirmed" | "rejected" | "unknown"> {
+    if (!HEX_64_RE.test(expectedHash)) return "unknown";
+    try {
+      if (await this.verifyBlockOnChain(expectedHash.toUpperCase())) {
+        return "confirmed";
+      }
+      if (previousFrontier && HEX_64_RE.test(previousFrontier)) {
+        const { url, data: info } = await this.postRpc(this.rpcUrls, {
+          action: "account_info",
+          account: this.address,
+          representative: "true",
+        });
+        if (typeof info.error === "string") return "unknown";
+        const currentFrontier =
+          typeof info.frontier === "string" ? info.frontier.toUpperCase() : "";
+        if (
+          HEX_64_RE.test(currentFrontier) &&
+          currentFrontier !== previousFrontier.toUpperCase() &&
+          currentFrontier !== expectedHash.toUpperCase()
+        ) {
+          // Verify that the conflicting frontier itself is genuinely signed by us.
+          await this.verifyFrontierBlock(currentFrontier, url);
+          return "rejected";
+        }
+      }
+      return "unknown";
+    } catch {
+      return "unknown";
     }
   }
 
@@ -319,7 +444,10 @@ export class NanoRpcSigner implements NanoSigner {
 
   public send(
     params: { to: string; amountRaw: bigint },
-    options?: { assertCanBroadcast?: () => void }
+    options?: {
+      assertCanBroadcast?: () => void;
+      onSignedBlock?: (hash: string, previous: string) => void;
+    }
   ): Promise<{
     hash: string;
     amountRaw: string;
@@ -348,14 +476,10 @@ export class NanoRpcSigner implements NanoSigner {
       if (!HEX_64_RE.test(frontier)) {
         throw new Error("Account has invalid or missing frontier");
       }
-      if (typeof info.balance !== "string" || !UINT_RE.test(info.balance)) {
-        throw new Error("Invalid balance field in account_info response");
-      }
-      if (typeof info.representative !== "string" || !isValidNanoAddress(info.representative)) {
-        throw new Error("Invalid or missing representative in account_info response");
-      }
-      const balanceRaw = BigInt(info.balance);
-      const representative = normalizeNanoAddress(info.representative);
+      // NEVER trust account_info.balance or representative — verify signed frontier block locally!
+      const verifiedFrontier = await this.verifyFrontierBlock(frontier, url);
+      const balanceRaw = verifiedFrontier.balanceRaw;
+      const representative = verifiedFrontier.representative;
       if (balanceRaw < params.amountRaw) {
         throw new Error("Insufficient confirmed balance");
       }
@@ -379,6 +503,8 @@ export class NanoRpcSigner implements NanoSigner {
       if (!expectedHash) {
         throw new Error("Failed to compute signed state block hash");
       }
+      // Persist expected hash & previous frontier BEFORE broadcasting for lost-reply recovery.
+      options?.onSignedBlock?.(expectedHash, frontier);
 
       let proc: Record<string, unknown>;
       try {
