@@ -455,7 +455,9 @@ export async function createNwcRelay(
 
         pruneBuffers(now);
         const already = (buffersByPub.get(env.to) ?? []).some((e) => e.dedupKey === dedupKey);
-        if (!already && approxBytes <= maxTotalBufferBytes) {
+        const canBuffer =
+          maxBufferedPerKey >= 1 && maxBufferedKeys >= 1 && approxBytes <= maxTotalBufferBytes;
+        if (!already && canBuffer) {
           while ((buffersByPub.get(env.to)?.length ?? 0) >= maxBufferedPerKey) {
             evictOne(state.ip, env.to);
           }

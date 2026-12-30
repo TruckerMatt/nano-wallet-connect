@@ -183,6 +183,14 @@ describe("relay", () => {
     expect(status).toBe(200);
   });
 
+  it("buffers nothing, and keeps running, with a buffer size of 0", async () => {
+    const relay = await startRelay({ maxBufferedPerKey: 0 });
+    const ws = (await dial(relay.url)) as WebSocket;
+    const { publicKeyHex } = generateX25519KeyPair();
+    ws.send(JSON.stringify({ action: "send", envelope: envelope(publicKeyHex, "request_00000001") }));
+    expect((await health(relay.httpUrl)).connections).toBe(1);
+  });
+
   it("does not let one address push other people's envelopes out of the buffer", async () => {
     const relay = await startRelay({
       trustProxy: true,
