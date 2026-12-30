@@ -8,7 +8,7 @@ import {
 } from "./crypto";
 import { AmbiguousBroadcastError } from "./nano-signer";
 import { DEFAULT_HEARTBEAT_MS } from "./heartbeat";
-import { NwcPolicyError, NwcPolicyStore } from "./policy";
+import { BlockTakenError, NwcPolicyError, NwcPolicyStore } from "./policy";
 import { RelaySocket, SUBS_PER_SOCKET } from "./relay-socket";
 import {
   ALL_NWC_METHODS,
@@ -27,6 +27,7 @@ import {
   type NwcRequestPayload,
   type NwcResponsePayload,
   type PublicConnectionInfo,
+  type SignedStateBlock,
 } from "./types";
 
 const DEFAULT_POLL_MS = 1_000;
@@ -269,7 +270,8 @@ export class NwcWalletHost {
 
   /**
    * Looks up every payment whose outcome is unknown. Runs on start and periodically.
-   * `released` counts reservations for which nothing was ever signed. `rejected` ones are not looked
+   * `released` counts reservations for which nothing was ever signed, or whose block turned out to be
+   * another payment. `rejected` ones are not looked
    * up any more but still count against the budget, like a payment made when they were signed.
    */
   public async reconcilePendingSpends(connectionId?: string): Promise<{
@@ -310,9 +312,12 @@ export class NwcWalletHost {
       if (!entry.hashBeforeBroadcast) return "stillPending";
       return this.policy.releaseSpend(connectionId, entry.id) ? "released" : "stillPending";
     }
+    if (this.policy.releaseTakenSpend(connectionId, entry.id)) return "released";
     const status = await this.signer.checkBlockStatus(entry.hash, entry.previous);
     if (status === "confirmed") {
-      this.policy.commitSpend(connectionId, entry.id, entry.hash);
+      if (!this.policy.commitSpend(connectionId, entry.id, entry.hash)) {
+        return this.policy.releaseTakenSpend(connectionId, entry.id) ? "released" : "stillPending";
+      }
       this.emit({
         type: "payment_sent",
         connectionId,
@@ -322,6 +327,40 @@ export class NwcWalletHost {
     }
     if (status === "rejected") this.policy.rejectSpend(connectionId, entry.id);
     return status === "rejected" || entry.status === "rejected" ? "rejected" : "stillPending";
+  }
+
+  /**
+   * A new payment got the same block as an earlier one whose outcome is unknown. Offers that block to
+   * the network on behalf of the earlier one, whose money it is. Returns whether that one is now paid,
+   * so that the new one can be signed at the next position.
+   */
+  private async settleBlockOwner(
+    { hash, owner }: BlockTakenError,
+    block: SignedStateBlock | undefined
+  ): Promise<boolean> {
+    if (!owner || this.activeReservations.has(owner.entry.id)) return false;
+    const { connectionId, entry } = owner;
+    try {
+      const outcome = await this.settlePending(connectionId, entry);
+      if (outcome === "confirmed" || outcome === "released") return outcome === "confirmed";
+      if (!block || !this.signer.rebroadcast) return false;
+      this.policy.renewSpend(connectionId, entry.id);
+      if ((await this.signer.rebroadcast(block)) !== "confirmed") return false;
+      if (!this.policy.commitSpend(connectionId, entry.id, hash)) return false;
+      this.emit({
+        type: "payment_sent",
+        connectionId,
+        detail: `${rawToXno(entry.amountRaw)} XNO -> ${entry.to} (${hash}), confirmed late`,
+      });
+      return true;
+    } catch (err) {
+      this.emit({
+        type: "request_error",
+        connectionId,
+        detail: `${entry.id} (block ${hash}) stands in the way of an identical payment: ${err instanceof Error ? err.message : "not settled"}`,
+      });
+      return false;
+    }
   }
 
   public revokeConnection(connectionId: string): PublicConnectionInfo | undefined {
@@ -541,11 +580,16 @@ export class NwcWalletHost {
 
   /**
    * The money is already sent here, so a full disk must not turn into "payment failed". The
-   * reservation stays, with its hash, and reconciling commits it later.
+   * reservation stays, with its hash, and reconciling commits it later. A block that is known to be
+   * another payment is not a success of this one.
    */
   private commitOrReport(connectionId: string, reservationId: string, hash: string): void {
+    let committed = true;
     try {
-      this.policy.commitSpend(connectionId, reservationId, hash);
+      committed = this.policy.commitSpend(connectionId, reservationId, hash);
+      if (!committed && !this.policy.releaseTakenSpend(connectionId, reservationId)) {
+        this.policy.releaseSpend(connectionId, reservationId);
+      }
     } catch (err) {
       this.emit({
         type: "request_error",
@@ -553,6 +597,7 @@ export class NwcWalletHost {
         detail: `paid (${hash}) but not recorded yet: ${err instanceof Error ? err.message : "write failed"}`,
       });
     }
+    if (!committed) throw new BlockTakenError(hash);
   }
 
   private async dispatchMethod(
@@ -656,9 +701,9 @@ export class NwcWalletHost {
         });
         this.activeReservations.add(reservationId);
 
-        let sent: { hash: string; amountRaw: string; amountXno: string; to: string };
-        try {
-          sent = await this.signer.send(
+        let taken: { error: BlockTakenError; block?: SignedStateBlock } | undefined;
+        const send = () =>
+          this.signer.send(
             { to: dest, amountRaw },
             {
               assertCanBroadcast: () => {
@@ -667,16 +712,28 @@ export class NwcWalletHost {
                 this.assertNotExpired(req);
               },
               onSignedBlock: (hash, previous, block) => {
-                this.policy.recordPendingBlock(
-                  conn.connectionId,
-                  reservationId,
-                  hash,
-                  previous,
-                  block
-                );
+                try {
+                  this.policy.recordPendingBlock(
+                    conn.connectionId,
+                    reservationId,
+                    hash,
+                    previous,
+                    block
+                  );
+                } catch (error) {
+                  if (error instanceof BlockTakenError) taken = { error, block };
+                  throw error;
+                }
               },
             }
           );
+
+        let sent: { hash: string; amountRaw: string; amountXno: string; to: string };
+        try {
+          sent = await send().catch(async (err) => {
+            if (!taken || !(await this.settleBlockOwner(taken.error, taken.block))) throw err;
+            return await send();
+          });
         } catch (err) {
           // Frees it only if no block was signed. A signed block can be published by any node that
           // got it, whatever that node says, so its amount stays in the budget.

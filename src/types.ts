@@ -97,6 +97,7 @@ export type NwcErrorCode =
   | "REPLAY_DETECTED"
   | "REQUEST_EXPIRED"
   | "OUTCOME_UNKNOWN"
+  | "TRY_AGAIN"
   | "INTERNAL_ERROR"
   | "TIMEOUT";
 
@@ -180,6 +181,8 @@ export interface ConnectionPolicy {
   spentBuckets?: SpentBucketEntry[];
   spentTotalRaw?: string;
   foldedIdempotency?: Record<string, FoldedPayment>;
+  /** Blocks of old payments that were made, newest last: no other payment may claim them. */
+  foldedHashes?: string[];
   seenIds: SeenRequestEntry[];
 }
 
@@ -225,7 +228,10 @@ export interface NanoSigner {
     options?: {
       /** Throws when the payment must no longer happen. Call it right before signing. */
       assertCanBroadcast?: () => void;
-      /** Persists the signed block. Must be called before broadcasting; if it throws, do not broadcast. */
+      /**
+       * Persists the signed block. Must be called before broadcasting; if it throws, do not broadcast.
+       * It throws when the block already belongs to another payment.
+       */
       onSignedBlock?: (hash: string, previous: string, block?: SignedStateBlock) => void;
     }
   ): Promise<{

@@ -40,7 +40,11 @@ const VALID_PERIODS = new Set<string>(Object.keys(BUDGET_PERIOD_SECONDS));
 const MAX_SEEN_IDS = 1000;
 const MAX_SPENDS_PER_CONN = 500;
 const MAX_FOLDED_IDEMPOTENCY = 1000;
+const MAX_FOLDED_HASHES = 2000;
 const MAX_PENDING_SPENDS = 100;
+/** Rejected payments that a total budget keeps until they are released. */
+const MAX_REJECTED_IN_TOTAL = 500;
+const FOLDED_ID = "folded_";
 const DEFAULT_MAX_CLOCK_SKEW_SEC = 120;
 const LOCK_WAIT_MS = 10_000;
 const RENAME_RETRY_MS = 2_000;
@@ -77,6 +81,22 @@ export class NwcPolicyError extends Error {
   constructor(code: NwcErrorCode, message: string) {
     super(message);
     this.code = code;
+  }
+}
+
+/**
+ * The same amount to the same recipient at the same chain position is the same block, so it can be
+ * only one payment. `owner` is set while the payment that has it is not known to be made.
+ */
+export class BlockTakenError extends NwcPolicyError {
+  constructor(
+    public readonly hash: string,
+    public readonly owner?: { connectionId: string; entry: ConnectionSpendEntry }
+  ) {
+    super(
+      "TRY_AGAIN",
+      "Nothing was sent for this request: its block would be the same as that of an earlier payment. Try again shortly"
+    );
   }
 }
 
@@ -220,6 +240,14 @@ export class NwcPolicyStore {
             throw new Error("Invalid foldedIdempotency entry in NWC state file");
           }
         }
+      }
+
+      if (
+        conn.foldedHashes !== undefined &&
+        (!Array.isArray(conn.foldedHashes) ||
+          !conn.foldedHashes.every((h) => typeof h === "string" && HEX_64_RE.test(h)))
+      ) {
+        throw new Error("Invalid foldedHashes in NWC state file");
       }
 
       const walletPub = conn.walletPubHex.toLowerCase();
@@ -712,7 +740,7 @@ export class NwcPolicyStore {
     const folded = conn.foldedIdempotency?.[idempotencyKey];
     if (folded) {
       return {
-        id: `folded_${idempotencyKey.slice(0, 12)}`,
+        id: FOLDED_ID + idempotencyKey,
         ts: conn.createdAt,
         to: folded.to,
         amountRaw: folded.amountRaw,
@@ -722,6 +750,36 @@ export class NwcPolicyStore {
       };
     }
     return undefined;
+  }
+
+  /** The other payment that has this block, over all connections; one that was made comes first. */
+  private findBlockOwner(
+    hash: string,
+    connectionId: string,
+    entryId: string
+  ): { connectionId: string; entry?: ConnectionSpendEntry; paid: boolean } | undefined {
+    const target = hash.toUpperCase();
+    let unresolved: { connectionId: string; entry: ConnectionSpendEntry; paid: boolean } | undefined;
+    for (const conn of this.connections.values()) {
+      const id = conn.connectionId;
+      if (conn.foldedHashes?.includes(target)) return { connectionId: id, paid: true };
+      const folded = Object.entries(conn.foldedIdempotency ?? {})
+        .filter(([, f]) => f.hash.toUpperCase() === target)
+        .map(([key]) => this.findByIdempotencyKey(id, key)!);
+      for (const entry of [...conn.spends, ...folded]) {
+        if (entry.hash?.toUpperCase() !== target) continue;
+        if (id === connectionId && entry.id === entryId) continue;
+        const owner = { connectionId: id, entry: { ...entry }, paid: entry.status === "committed" };
+        if (owner.paid) return owner;
+        unresolved ??= owner;
+      }
+    }
+    return unresolved;
+  }
+
+  /** Whether this block is known to be another payment, so that this one was not made with it. */
+  public isPaidByAnother(connectionId: string, entryId: string, hash: string): boolean {
+    return this.findBlockOwner(hash, connectionId, entryId)?.paid === true;
   }
 
   public reserveSpend(
@@ -769,6 +827,16 @@ export class NwcPolicyStore {
         );
       }
 
+      if (
+        conn.budgetPeriod === "total" &&
+        conn.spends.filter((s) => s.status === "rejected").length >= MAX_REJECTED_IN_TOTAL
+      ) {
+        throw new NwcPolicyError(
+          "RATE_LIMITED",
+          "Too many rejected payments; the wallet's owner has to release them first"
+        );
+      }
+
       const now = this.nowSeconds();
       const spent = this.getSpentInWindowRaw(conn, now);
       const budget = BigInt(conn.budgetRaw);
@@ -796,7 +864,8 @@ export class NwcPolicyStore {
 
   /**
    * Stores the signed block of a reservation. Must succeed before the block is broadcast: it is what
-   * makes an unknown outcome resolvable later. Throws when the connection was revoked meanwhile.
+   * makes an unknown outcome resolvable later. Throws when the connection was revoked meanwhile, and
+   * a `BlockTakenError` when the block already belongs to another payment.
    */
   public recordPendingBlock(
     connectionId: string,
@@ -811,6 +880,15 @@ export class NwcPolicyStore {
       this.assertActiveAndAllowed(conn, "pay");
       const entry = conn.spends.find((s) => s.id === reservationId && s.status === "pending");
       if (!entry) throw new Error("Reservation no longer exists");
+      const owner = this.findBlockOwner(hash, connectionId, reservationId);
+      if (owner) {
+        throw new BlockTakenError(
+          hash.toUpperCase(),
+          owner.paid || !owner.entry
+            ? undefined
+            : { connectionId: owner.connectionId, entry: owner.entry }
+        );
+      }
       entry.hash = hash.toUpperCase();
       entry.previous = previous.toUpperCase();
       if (block) entry.block = { ...block };
@@ -890,12 +968,16 @@ export class NwcPolicyStore {
     return out;
   }
 
-  public commitSpend(connectionId: string, reservationId: string, hash: string): void {
-    this.transact(() => {
+  /** Returns false, and changes nothing, when the block is known to be another payment. */
+  public commitSpend(connectionId: string, reservationId: string, hash: string): boolean {
+    return this.transact(() => {
       const conn = this.connections.get(connectionId);
-      if (!conn) return;
+      if (!conn) return true;
+      if (this.isPaidByAnother(connectionId, reservationId, hash)) return false;
+      const folded = this.findFolded(conn, reservationId);
+      if (folded) delete folded.rejected;
       const idx = conn.spends.findIndex((s) => s.id === reservationId);
-      if (idx < 0) return;
+      if (idx < 0) return true;
 
       conn.spends[idx] = {
         ...conn.spends[idx],
@@ -905,12 +987,45 @@ export class NwcPolicyStore {
       // Only needed while the outcome is unknown.
       delete conn.spends[idx].block;
       this.foldOldSpends(conn);
+      return true;
+    });
+  }
+
+  private findFolded(conn: ConnectionPolicy, entryId: string): FoldedPayment | undefined {
+    if (!entryId.startsWith(FOLDED_ID)) return undefined;
+    const key = entryId.slice(FOLDED_ID.length);
+    return Object.hasOwn(conn.foldedIdempotency ?? {}, key)
+      ? conn.foldedIdempotency![key]
+      : undefined;
+  }
+
+  /**
+   * Frees a payment whose block turned out to be another payment: this one was not made, and the
+   * block is counted there.
+   */
+  public releaseTakenSpend(connectionId: string, entryId: string): boolean {
+    const known = this.connections.get(connectionId);
+    const current =
+      known?.spends.find((s) => s.id === entryId)?.hash ??
+      (known && this.findFolded(known, entryId)?.hash);
+    if (!current || !this.isPaidByAnother(connectionId, entryId, current)) return false;
+    return this.transact(() => {
+      const conn = this.connections.get(connectionId);
+      const entry = conn?.spends.find((s) => s.id === entryId);
+      const folded = conn && this.findFolded(conn, entryId);
+      const hash = entry?.hash ?? folded?.hash;
+      if (!conn || !hash || entry?.status === "committed" || (folded && !folded.rejected)) return false;
+      if (!this.isPaidByAnother(connectionId, entryId, hash)) return false;
+      if (folded) delete conn.foldedIdempotency![entryId.slice(FOLDED_ID.length)];
+      else conn.spends = conn.spends.filter((s) => s !== entry);
+      return true;
     });
   }
 
   /**
    * Folds the oldest finished spends into exact persistent buckets/totals so dust payments
-   * can NEVER bypass the rolling budget or drop pending reservations.
+   * can NEVER bypass the rolling budget or drop pending reservations. Rejected payments never leave a
+   * total budget by themselves, so there they stay as they are, for `release-pending`.
    */
   private foldOldSpends(conn: ConnectionPolicy): void {
     const now = this.nowSeconds();
@@ -920,7 +1035,7 @@ export class NwcPolicyStore {
     const pending: ConnectionSpendEntry[] = [];
     const finished: ConnectionSpendEntry[] = [];
     for (const s of conn.spends) {
-      if (s.status === "pending") pending.push(s);
+      if (s.status === "pending" || (s.status === "rejected" && periodSec === null)) pending.push(s);
       else finished.push(s);
     }
 
@@ -937,10 +1052,13 @@ export class NwcPolicyStore {
       Object.entries(conn.foldedIdempotency ?? {})
     );
 
+    const foldedHashes = [...(conn.foldedHashes ?? [])];
+
     if (finished.length > MAX_SPENDS_PER_CONN) {
       const overflowCount = finished.length - MAX_SPENDS_PER_CONN;
       const toFold = finished.splice(0, overflowCount);
       for (const s of toFold) {
+        if (s.status === "committed" && s.hash) foldedHashes.push(s.hash.toUpperCase());
         if (s.idempotencyKey && s.hash) {
           foldedMap.set(s.idempotencyKey, {
             to: s.to,
@@ -969,6 +1087,7 @@ export class NwcPolicyStore {
     conn.spends = [...finished, ...pending].sort((a, b) => a.ts - b.ts);
     conn.spentBuckets = nextBuckets;
     conn.spentTotalRaw = spentTotal.toString();
+    if (foldedHashes.length > 0) conn.foldedHashes = foldedHashes.slice(-MAX_FOLDED_HASHES);
     if (foldedMap.size > 0) {
       const cleanFolded = Object.create(null) as Record<string, FoldedPayment>;
       for (const [k, v] of foldedMap.entries()) {

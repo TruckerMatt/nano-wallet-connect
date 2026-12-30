@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { build } from "esbuild";
@@ -207,7 +207,7 @@ describe("state file shared by several processes", () => {
 
   it("keeps amounts and keys of rejected payments when it folds old entries", () => {
     const store = new NwcPolicyStore();
-    const { connectionId } = pair(store, { budgetPeriod: "total" });
+    const { connectionId } = pair(store);
     for (let i = 0; i < 502; i++) {
       const id = store.reserveSpend(connectionId, {
         to: RECIPIENT,
@@ -220,6 +220,82 @@ describe("state file shared by several processes", () => {
     expect(store.get(connectionId)!.spends).toHaveLength(500);
     expect(store.listPublic()[0].spentInWindowRaw).toBe("502");
     expect(store.findByIdempotencyKey(connectionId, "k0")!.status).toBe("rejected");
+  });
+
+  it("keeps every rejected payment of a total budget releasable", () => {
+    const store = new NwcPolicyStore();
+    const { connectionId } = pair(store, { budgetPeriod: "total" });
+    const sign = (i: number) => {
+      const id = store.reserveSpend(connectionId, { to: RECIPIENT, amountRaw: 1n });
+      const hash = i.toString(16).padStart(64, "0");
+      store.recordPendingBlock(connectionId, id, hash, "b".repeat(64), BLOCK);
+      return { id, hash };
+    };
+    const reject = (i: number) => store.rejectSpend(connectionId, sign(i).id);
+    reject(0);
+    // Enough payments for the first one to be folded.
+    for (let i = 1; i <= 502; i++) {
+      const { id, hash } = sign(i);
+      store.commitSpend(connectionId, id, hash);
+    }
+    const [{ entry }] = store.listUnsettledSpends();
+    expect(entry.hash).toBe("0".repeat(64));
+    expect(store.listPublic()[0].spentInWindowRaw).toBe("503");
+    expect(store.releaseSpend(connectionId, entry.id, { force: true })).toBe(true);
+    expect(store.listPublic()[0].spentInWindowRaw).toBe("502");
+
+    // They are never dropped, so there is a limit.
+    for (let i = 1000; i < 1500; i++) reject(i);
+    expect(() => sign(2000)).toThrow(/rejected payments/);
+    store.releaseSpend(connectionId, store.listUnsettledSpends()[0].entry.id, { force: true });
+    expect(() => sign(2000)).not.toThrow();
+  });
+
+  it("lets only one payment have a block, also after a restart and after folding", () => {
+    const store = new NwcPolicyStore({ stateFile });
+    const a = pair(store).connectionId;
+    const b = pair(store).connectionId;
+    const reserve = (id: string, idempotencyKey?: string) =>
+      store.reserveSpend(id, { to: RECIPIENT, amountRaw: 1n, idempotencyKey });
+    const [HASH, PREV] = ["a".repeat(64), "b".repeat(64)];
+    const first = reserve(a);
+    store.recordPendingBlock(a, first, HASH, PREV, BLOCK);
+    const second = reserve(b);
+    const claim = (s: NwcPolicyStore) => {
+      try {
+        s.recordPendingBlock(b, second, HASH, PREV, BLOCK);
+      } catch (err) {
+        return err;
+      }
+    };
+    expect(claim(new NwcPolicyStore({ stateFile }))).toMatchObject({
+      code: "TRY_AGAIN",
+      owner: { connectionId: a, entry: { id: first } },
+    });
+    store.commitSpend(a, first, HASH);
+    // The entry leaves the list when 500 newer ones exist.
+    const state = JSON.parse(readFileSync(stateFile, "utf8"));
+    const conn = state.connections.find((c: { connectionId: string }) => c.connectionId === a);
+    for (let i = 0; i < 500; i++) {
+      conn.spends.push({
+        id: `s${i}`,
+        ts: conn.spends[0].ts,
+        to: RECIPIENT,
+        amountRaw: "1",
+        status: "committed",
+        hash: i.toString(16).padStart(64, "0"),
+      });
+    }
+    writeFileSync(stateFile, JSON.stringify(state));
+    const last = reserve(a);
+    store.recordPendingBlock(a, last, "c".repeat(64), PREV, BLOCK);
+    store.commitSpend(a, last, "c".repeat(64));
+    const restarted = new NwcPolicyStore({ stateFile });
+    expect(restarted.get(a)!.spends.some((s) => s.id === first)).toBe(false);
+    const err = claim(restarted);
+    expect(err).toMatchObject({ code: "TRY_AGAIN" });
+    expect((err as { owner?: unknown }).owner).toBeUndefined();
+    expect(restarted.commitSpend(b, second, HASH)).toBe(false);
   });
 
   it("does not record a block for a connection that was revoked meanwhile", () => {
