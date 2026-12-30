@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,11 +7,15 @@ import { build } from "esbuild";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { generateX25519KeyPair } from "../src/crypto";
 import { NwcPolicyStore } from "../src/policy";
+import type { SignedStateBlock } from "../src/types";
 import { NwcWalletHost } from "../src/wallet-host";
 import { fakeSigner, RECIPIENT, XNO } from "./helpers";
 
+/** Only stored, never checked, by the policy store. */
+const BLOCK = {} as SignedStateBlock;
 let bundleDir: string;
 let childScript: string;
+let cliScript: string;
 let dir: string;
 let stateFile: string;
 const children: ChildProcess[] = [];
@@ -26,6 +30,18 @@ beforeAll(async () => {
     platform: "node",
     format: "cjs",
     logLevel: "error",
+  });
+  cliScript = join(bundleDir, "cli.mjs");
+  await build({
+    entryPoints: [join(import.meta.dirname, "..", "src", "cli.ts")],
+    outfile: cliScript,
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    logLevel: "error",
+    banner: {
+      js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);',
+    },
   });
 });
 afterAll(() => rmSync(bundleDir, { recursive: true, force: true }));
@@ -166,6 +182,78 @@ describe("state file shared by several processes", () => {
     const id = store.reserveSpend(bot.connectionId, { to: RECIPIENT, amountRaw: XNO / 100n });
     store.commitSpend(bot.connectionId, id, "b".repeat(64));
     expect(JSON.parse(readFileSync(stateFile, "utf8")).connections[0].spends).toHaveLength(3);
+  });
+
+  it("counts a rejected payment like a made one: for its window, or for good in a total budget", () => {
+    for (const budgetPeriod of ["day", "total"] as const) {
+      const file = join(dir, `${budgetPeriod}.json`);
+      let now = 1_750_000_000;
+      const open = () => new NwcPolicyStore({ stateFile: file, nowSeconds: () => now });
+      const store = open();
+      const { connectionId } = pair(store, { budgetPeriod });
+      const reservation = store.reserveSpend(connectionId, { to: RECIPIENT, amountRaw: XNO });
+      store.recordPendingBlock(connectionId, reservation, "a".repeat(64), "b".repeat(64), BLOCK);
+      expect(store.rejectSpend(connectionId, reservation)).toBe(true);
+      expect(open().listPublic()[0].remainingInWindowRaw).toBe("0");
+      now += 86_401;
+      expect(open().listPublic()[0].remainingInWindowRaw).toBe(
+        budgetPeriod === "day" ? XNO.toString() : "0"
+      );
+      // Offering the block again makes it count from now on.
+      store.renewSpend(connectionId, reservation);
+      expect(open().listPublic()[0].remainingInWindowRaw).toBe("0");
+    }
+  });
+
+  it("keeps amounts and keys of rejected payments when it folds old entries", () => {
+    const store = new NwcPolicyStore();
+    const { connectionId } = pair(store, { budgetPeriod: "total" });
+    for (let i = 0; i < 502; i++) {
+      const id = store.reserveSpend(connectionId, {
+        to: RECIPIENT,
+        amountRaw: 1n,
+        idempotencyKey: `k${i}`,
+      });
+      store.recordPendingBlock(connectionId, id, i.toString(16).padStart(64, "0"), "b".repeat(64), BLOCK);
+      store.rejectSpend(connectionId, id);
+    }
+    expect(store.get(connectionId)!.spends).toHaveLength(500);
+    expect(store.listPublic()[0].spentInWindowRaw).toBe("502");
+    expect(store.findByIdempotencyKey(connectionId, "k0")!.status).toBe("rejected");
+  });
+
+  it("does not record a block for a connection that was revoked meanwhile", () => {
+    const store = new NwcPolicyStore();
+    const { connectionId } = pair(store);
+    const id = store.reserveSpend(connectionId, { to: RECIPIENT, amountRaw: 1n });
+    store.revoke(connectionId);
+    expect(() =>
+      store.recordPendingBlock(connectionId, id, "a".repeat(64), "b".repeat(64), BLOCK)
+    ).toThrow(/revoked/i);
+    expect(store.listPendingSpends()[0].entry.hash).toBeUndefined();
+  });
+
+  it("frees a signed payment only by force, with a warning", () => {
+    const store = new NwcPolicyStore({ stateFile });
+    const { connectionId } = pair(store);
+    const id = store.reserveSpend(connectionId, { to: RECIPIENT, amountRaw: 1n });
+    store.recordPendingBlock(connectionId, id, "a".repeat(64), "b".repeat(64), BLOCK);
+    expect(store.releaseSpend(connectionId, id)).toBe(false);
+    const cli = (...extra: string[]) =>
+      spawnSync(
+        process.execPath,
+        [cliScript, "release-pending", "--state-file", stateFile, "--id", connectionId, "--reservation", id, ...extra],
+        { encoding: "utf8" }
+      );
+    const refused = cli();
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain("A".repeat(64));
+    expect(refused.stderr).toContain("--force");
+    expect(new NwcPolicyStore({ stateFile }).listPendingSpends()).toHaveLength(1);
+    const forced = cli("--force");
+    expect(forced.status).toBe(0);
+    expect(forced.stderr).toMatch(/warning/i);
+    expect(new NwcPolicyStore({ stateFile }).listPendingSpends()).toHaveLength(0);
   });
 
   it("treats an empty recipient list as nobody", () => {

@@ -21,7 +21,8 @@ const RETRIABLE_RPC_RE =
   /rate.?limit|too many|disabled|not allowed|not supported|unavailable|timeout|timed out|overloaded|connection error/i;
 
 /**
- * Node answers that mean the block itself is unacceptable. "Old block" and "Fork" are not here: our
+ * Node answers that say the block itself is unacceptable. They only choose the wording of the error:
+ * a node can publish a block and deny it, so nothing is ever released because of them. "Old block" and "Fork" are not here: our
  * block may be the one the node already has. Neither is "Gap previous": the node keeps such a block
  * and can still accept it later.
  */
@@ -395,9 +396,8 @@ export class NanoRpcSigner implements NanoSigner {
   }
 
   /**
-   * Sends one signed block to the configured nodes until one accepts it.
-   * "rejected" needs a definitive rejection from every node that was tried and no node having the
-   * block; anything less is "unknown", because a node that failed to answer may have published it.
+   * Sends one signed block to the configured nodes until one accepts it. "rejected" means that all of
+   * them rejected the block itself and none has it, which is still only their word.
    */
   private async broadcast(
     signed: SignedStateBlock,
@@ -422,8 +422,9 @@ export class NanoRpcSigner implements NanoSigner {
         }
         detail =
           typeof data.error === "string" ? data.error : "node answered without the block's hash";
-        if (typeof data.error === "string" && DEFINITIVE_REJECTION_RE.test(data.error)) break;
-        uncertain = true;
+        if (typeof data.error !== "string" || !DEFINITIVE_REJECTION_RE.test(data.error)) {
+          uncertain = true;
+        }
       } catch (err) {
         detail = err instanceof Error ? err.message : "network error";
         uncertain = true;
@@ -449,7 +450,7 @@ export class NanoRpcSigner implements NanoSigner {
     try {
       if (await this.verifyBlockOnChain(target)) return "confirmed";
       if (!previousFrontier || !HEX_64_RE.test(previousFrontier)) return "unknown";
-      // The block is dead only if another block signed by us was confirmed at the same position.
+      // The block looks dead only if another block signed by us was confirmed at the same position.
       // A frontier that merely moved proves nothing: it may be a successor of our block.
       const { url, data: info } = await this.postRpc(this.rpcUrls, {
         action: "account_info",

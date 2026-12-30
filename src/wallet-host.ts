@@ -31,6 +31,8 @@ import {
 
 const DEFAULT_POLL_MS = 1_000;
 const DEFAULT_RECONCILE_MS = 60_000;
+/** How long closing may take to deliver the last answers. */
+const CLOSE_FLUSH_MS = 2_000;
 
 export interface NwcWalletHostOptions {
   signer: NanoSigner;
@@ -266,22 +268,32 @@ export class NwcWalletHost {
   }
 
   /**
-   * Looks up every payment whose outcome is unknown and commits or releases its reservation.
-   * Runs on start and periodically; a reservation that cannot be settled stays reserved.
+   * Looks up every payment whose outcome is unknown. Runs on start and periodically.
+   * `released` counts reservations for which nothing was ever signed. `rejected` ones are not looked
+   * up any more but still count against the budget, like a payment made when they were signed.
    */
   public async reconcilePendingSpends(connectionId?: string): Promise<{
     confirmed: number;
     released: number;
+    rejected: number;
     stillPending: number;
   }> {
-    const counts = { confirmed: 0, released: 0, stillPending: 0 };
+    const counts = { confirmed: 0, released: 0, rejected: 0, stillPending: 0 };
     for (const { connectionId: id, entry } of this.policy.listPendingSpends(connectionId)) {
       // Looked up again because a payment may have changed it while an earlier one was settled.
       const current = this.policy.listPendingSpends(id).find((p) => p.entry.id === entry.id);
       if (!current) continue;
-      const outcome = this.activeReservations.has(entry.id)
-        ? "stillPending"
-        : await this.settlePending(id, current.entry);
+      if (this.activeReservations.has(entry.id)) {
+        counts.stillPending += 1;
+        continue;
+      }
+      let outcome = await this.settlePending(id, current.entry);
+      if (
+        outcome === "stillPending" &&
+        this.policy.rejectSpend(id, entry.id, { onlyIfAgedOut: true })
+      ) {
+        outcome = "rejected";
+      }
       counts[outcome] += 1;
     }
     return counts;
@@ -290,15 +302,13 @@ export class NwcWalletHost {
   private async settlePending(
     connectionId: string,
     entry: ConnectionSpendEntry
-  ): Promise<"confirmed" | "released" | "stillPending"> {
+  ): Promise<"confirmed" | "released" | "rejected" | "stillPending"> {
     if (!this.signer.checkBlockStatus) return "stillPending";
     if (!entry.hash) {
       // The hash is stored before broadcasting, so without one nothing was sent. Reservations from
       // versions that did not do that carry no such proof and stay reserved.
       if (!entry.hashBeforeBroadcast) return "stillPending";
-      return this.policy.releaseSpend(connectionId, entry.id, { onlyIfNeverBroadcast: true })
-        ? "released"
-        : "stillPending";
+      return this.policy.releaseSpend(connectionId, entry.id) ? "released" : "stillPending";
     }
     const status = await this.signer.checkBlockStatus(entry.hash, entry.previous);
     if (status === "confirmed") {
@@ -310,11 +320,8 @@ export class NwcWalletHost {
       });
       return "confirmed";
     }
-    if (status === "rejected") {
-      this.policy.releaseSpend(connectionId, entry.id);
-      return "released";
-    }
-    return "stillPending";
+    if (status === "rejected") this.policy.rejectSpend(connectionId, entry.id);
+    return status === "rejected" || entry.status === "rejected" ? "rejected" : "stillPending";
   }
 
   public revokeConnection(connectionId: string): PublicConnectionInfo | undefined {
@@ -353,6 +360,7 @@ export class NwcWalletHost {
   }
 
   private async handleEnvelope(relayUrl: string, rawEnvelope: unknown): Promise<void> {
+    if (this.closed) return;
     if (!rawEnvelope || typeof rawEnvelope !== "object" || Array.isArray(rawEnvelope)) return;
     const partial = rawEnvelope as Partial<NwcEnvelope>;
     if (typeof partial.to !== "string") return;
@@ -403,6 +411,13 @@ export class NwcWalletHost {
     await this.policy.withConnectionLock(conn.connectionId, async () => {
       if (this.closed) return;
       try {
+        // Delivered twice, or again after a restart. The first delivery may have been executed, so an
+        // error would be a lie. Repeat what is known about the payment, or stay silent.
+        if (this.policy.hasSeenRequest(conn.connectionId, env.id)) {
+          const known = this.earlierAttempt(conn, req);
+          if (known) this.sendEncryptedResponse(conn, env.id, known);
+          return;
+        }
         this.assertNotExpired(req);
         // Check active status BEFORE mutating seenIds / fsyncing disk.
         this.policy.assertActiveAndAllowed(conn, req.method);
@@ -426,12 +441,57 @@ export class NwcWalletHost {
           connectionId: conn.connectionId,
           detail: `${code}: ${err instanceof Error ? err.message : "Wallet error"}`,
         });
-        this.sendEncryptedResponse(conn, env.id, {
-          resultType: req.method,
-          error: { code, message: clientMessage },
-        });
+        // "This request failed" would read as "you have not paid" if an earlier one may have paid.
+        const known = code === "INVALID_PARAMS" ? undefined : this.earlierAttempt(conn, req);
+        this.sendEncryptedResponse(
+          conn,
+          env.id,
+          known ?? { resultType: req.method, error: { code, message: clientMessage } }
+        );
       }
     });
+  }
+
+  private receipt(conn: ConnectionPolicy, entry: ConnectionSpendEntry): Record<string, unknown> {
+    const pub = this.policy.toPublicConnection(conn);
+    return {
+      hash: entry.hash,
+      to: entry.to,
+      amountRaw: entry.amountRaw,
+      amountXno: rawToXno(entry.amountRaw),
+      idempotentReplay: true,
+      remainingInWindowRaw: pub.remainingInWindowRaw,
+      remainingInWindowXno: pub.remainingInWindowXno,
+    };
+  }
+
+  /** What is recorded about the payment that this request's idempotency key belongs to, if any. */
+  private earlierAttempt(
+    conn: ConnectionPolicy,
+    req: NwcRequestPayload
+  ): NwcResponsePayload | undefined {
+    const key = req.method === "pay" ? req.params?.idempotencyKey : undefined;
+    if (typeof key !== "string" || !key.trim()) return undefined;
+    const entry = this.policy.findByIdempotencyKey(conn.connectionId, key.trim());
+    if (!entry) return undefined;
+    try {
+      const sameTo = normalizeNanoAddress(String(req.params?.to)) === entry.to;
+      if (!sameTo || this.parseRequestedAmountRaw(req.params ?? {})?.toString() !== entry.amountRaw) {
+        return undefined; // the key of another payment
+      }
+    } catch {
+      return undefined;
+    }
+    if (entry.status === "committed") {
+      return { resultType: "pay", result: this.receipt(conn, entry) };
+    }
+    return {
+      resultType: "pay",
+      error: {
+        code: "OUTCOME_UNKNOWN",
+        message: "An earlier attempt with this idempotencyKey may have been paid; do not pay again",
+      },
+    };
   }
 
   /**
@@ -442,7 +502,7 @@ export class NwcWalletHost {
     if (req.expiresAt !== undefined && this.nowSeconds() > req.expiresAt) {
       throw new NwcPolicyError(
         "REQUEST_EXPIRED",
-        "Request expired before the wallet started it (check both clocks); nothing was done"
+        "Request expired before the wallet started it (check both clocks); it did nothing"
       );
     }
   }
@@ -561,43 +621,30 @@ export class NwcWalletHost {
                 "idempotencyKey already used with different payment parameters"
               );
             }
-            let hash = prev.hash;
             let paid = prev.status === "committed";
             if (!paid) {
               const settled = await this.settlePending(conn.connectionId, prev);
               paid = settled === "confirmed";
-              if (settled === "stillPending") {
+              if (settled === "stillPending" || settled === "rejected") {
                 // The client is asking for this payment again: offer the network the same block.
-                this.policy.syncFromDisk();
-                this.policy.assertActiveAndAllowed(conn, "pay");
-                const again =
-                  prev.block && this.signer.rebroadcast
-                    ? await this.signer.rebroadcast(prev.block)
-                    : "unknown";
+                let again = "unknown";
+                if (prev.block && this.signer.rebroadcast) {
+                  this.policy.syncFromDisk();
+                  this.policy.renewSpend(conn.connectionId, prev.id);
+                  again = await this.signer.rebroadcast(prev.block);
+                }
                 if (again !== "confirmed" || !prev.hash) {
                   throw new NwcPolicyError(
                     "OUTCOME_UNKNOWN",
                     "The outcome of the payment with this idempotencyKey is still unknown; do not pay again"
                   );
                 }
-                hash = prev.hash;
                 this.commitOrReport(conn.connectionId, prev.id, prev.hash);
                 paid = true;
               }
             }
-            // A payment that turned out never to have happened is made anew below.
-            if (paid) {
-              const pub = this.policy.toPublicConnection(conn);
-              return {
-                hash,
-                to: prev.to,
-                amountRaw: prev.amountRaw,
-                amountXno: rawToXno(prev.amountRaw),
-                idempotentReplay: true,
-                remainingInWindowRaw: pub.remainingInWindowRaw,
-                remainingInWindowXno: pub.remainingInWindowXno,
-              };
-            }
+            // One for which nothing was ever signed is made anew below.
+            if (paid) return this.receipt(conn, prev);
           }
         }
 
@@ -631,14 +678,20 @@ export class NwcWalletHost {
             }
           );
         } catch (err) {
-          // On ambiguous broadcast outcomes, KEEP the reservation pending to prevent double-pay.
-          if (err instanceof AmbiguousBroadcastError) {
+          // Frees it only if no block was signed. A signed block can be published by any node that
+          // got it, whatever that node says, so its amount stays in the budget.
+          const freed =
+            !(err instanceof AmbiguousBroadcastError) &&
+            this.policy.releaseSpend(conn.connectionId, reservationId);
+          if (!freed) {
+            if (!(err instanceof AmbiguousBroadcastError)) {
+              this.policy.rejectSpend(conn.connectionId, reservationId);
+            }
             throw new NwcPolicyError(
               "OUTCOME_UNKNOWN",
               "The payment may or may not have been published; do not pay again. Ask again with the same idempotencyKey"
             );
           }
-          this.policy.releaseSpend(conn.connectionId, reservationId);
           if (err instanceof NwcPolicyError) throw err;
           const msg = err instanceof Error ? err.message : "Payment failed";
           if (/insufficient/i.test(msg)) {
@@ -709,13 +762,12 @@ export class NwcWalletHost {
     this.closed = true;
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.reconcileTimer) clearInterval(this.reconcileTimer);
-    for (const sockets of this.relays.values()) {
-      for (const socket of sockets) socket.close();
-    }
+    // Payments under way finish and answer first; a client without an answer might pay again.
+    await Promise.allSettled(Array.from(this.inFlight));
+    const sockets = Array.from(this.relays.values()).flat();
     this.relays.clear();
-    if (this.inFlight.size > 0) {
-      await Promise.allSettled(Array.from(this.inFlight));
-    }
-    this.policy.releaseDaemon();
+    await Promise.all(sockets.map((s) => s.closeGracefully(CLOSE_FLUSH_MS)));
+    if (this.started) this.policy.releaseDaemon();
+    this.started = false;
   }
 }

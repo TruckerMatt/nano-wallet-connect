@@ -26,6 +26,7 @@ import {
   type BudgetPeriod,
   type ConnectionPolicy,
   type ConnectionSpendEntry,
+  type FoldedPayment,
   type NwcErrorCode,
   type NwcMethod,
   type PublicConnectionInfo,
@@ -87,6 +88,7 @@ export class NwcPolicyStore {
   private readonly locks = new Map<string, Promise<unknown>>();
   private lastLoadedSig = "";
   private inTransaction = false;
+  private daemonClaimed = false;
   private releaseDaemonLock: (() => void) | null = null;
   /** Key pairs already checked, so re-reading the file does not redo one X25519 operation per pairing. */
   private readonly verifiedKeyPairs = new Set<string>();
@@ -212,7 +214,8 @@ export class NwcPolicyStore {
             typeof v.amountRaw !== "string" ||
             !UINT_RE.test(v.amountRaw) ||
             typeof v.hash !== "string" ||
-            !HEX_64_RE.test(v.hash)
+            !HEX_64_RE.test(v.hash) ||
+            (v.rejected !== undefined && typeof v.rejected !== "boolean")
           ) {
             throw new Error("Invalid foldedIdempotency entry in NWC state file");
           }
@@ -246,7 +249,7 @@ export class NwcPolicyStore {
           !isValidNanoAddress(s.to) ||
           typeof s.amountRaw !== "string" ||
           !UINT_RE.test(s.amountRaw) ||
-          (s.status !== "pending" && s.status !== "committed")
+          (s.status !== "pending" && s.status !== "committed" && s.status !== "rejected")
         ) {
           throw new Error("Invalid spend entry in NWC state file");
         }
@@ -445,18 +448,26 @@ export class NwcPolicyStore {
    * Two daemons would each answer every request, and so pay twice.
    */
   public claimDaemon(): void {
-    if (!this.stateFile || this.releaseDaemonLock) return;
+    if (this.daemonClaimed) {
+      throw new Error("Another wallet host is already running on this policy store");
+    }
+    if (!this.stateFile) {
+      this.daemonClaimed = true;
+      return;
+    }
     const file = this.canonicalStateFile();
     const release = acquireFileLock(`${file}.daemon.lock`, 0);
     if (!release) {
       throw new Error(`Another wallet daemon is already running on state file ${file}`);
     }
     this.releaseDaemonLock = release;
+    this.daemonClaimed = true;
   }
 
   public releaseDaemon(): void {
     this.releaseDaemonLock?.();
     this.releaseDaemonLock = null;
+    this.daemonClaimed = false;
   }
 
   public withConnectionLock<T>(connectionId: string, fn: () => Promise<T>): Promise<T> {
@@ -579,6 +590,11 @@ export class NwcPolicyStore {
     });
   }
 
+  /**
+   * What counts against the budget. A signed block counts like a payment from its `ts` on, whether
+   * nodes confirmed it, rejected it, or never answered: whoever has it can publish it. A reservation
+   * without a block counts until it is released.
+   */
   public getSpentInWindowRaw(conn: ConnectionPolicy, now = this.nowSeconds()): bigint {
     const periodSec = BUDGET_PERIOD_SECONDS[conn.budgetPeriod];
     if (periodSec === null) {
@@ -598,7 +614,7 @@ export class NwcPolicyStore {
       }
     }
     for (const s of conn.spends) {
-      if (s.ts >= cutoff || s.status === "pending") {
+      if (s.ts >= cutoff || (s.status === "pending" && s.hash === undefined)) {
         sum += BigInt(s.amountRaw);
       }
     }
@@ -645,6 +661,11 @@ export class NwcPolicyStore {
         `Method "${method}" is not permitted on this connection`
       );
     }
+  }
+
+  /** True for a request that was already started, in this process or before a restart. */
+  public hasSeenRequest(connectionId: string, reqId: string): boolean {
+    return this.connections.get(connectionId)?.seenIds.some((e) => e.id === reqId) ?? false;
   }
 
   public checkAndRecordRequestId(
@@ -695,7 +716,7 @@ export class NwcPolicyStore {
         ts: conn.createdAt,
         to: folded.to,
         amountRaw: folded.amountRaw,
-        status: "committed",
+        status: folded.rejected ? "rejected" : "committed",
         hash: folded.hash,
         idempotencyKey,
       };
@@ -796,6 +817,64 @@ export class NwcPolicyStore {
     });
   }
 
+  /** Payments not known to be made that take up budget: pending ones, and rejected ones that still count. */
+  public listUnsettledSpends(): Array<{ connectionId: string; entry: ConnectionSpendEntry }> {
+    return Array.from(this.connections.values()).flatMap((c) =>
+      c.spends
+        .filter((s) => s.status === "pending" || (s.status === "rejected" && !this.hasAgedOut(c, s)))
+        .map((s) => ({ connectionId: c.connectionId, entry: { ...s } }))
+    );
+  }
+
+  private hasAgedOut(conn: ConnectionPolicy, entry: ConnectionSpendEntry): boolean {
+    const periodSec = BUDGET_PERIOD_SECONDS[conn.budgetPeriod];
+    return periodSec !== null && entry.ts < this.nowSeconds() - periodSec;
+  }
+
+  /**
+   * Stops looking a signed payment up. Its amount, key and block stay: see `getSpentInWindowRaw`.
+   * With `onlyIfAgedOut`, only when it no longer counts against the budget. Returns whether it did.
+   */
+  public rejectSpend(
+    connectionId: string,
+    reservationId: string,
+    options: { onlyIfAgedOut?: boolean } = {}
+  ): boolean {
+    const find = () => {
+      const conn = this.connections.get(connectionId);
+      const entry = conn?.spends.find((s) => s.id === reservationId);
+      if (!conn || entry?.status !== "pending" || entry.hash === undefined) return undefined;
+      return options.onlyIfAgedOut && !this.hasAgedOut(conn, entry) ? undefined : { conn, entry };
+    };
+    if (!find()) return false;
+    return this.transact(() => {
+      const found = find();
+      if (!found) return false;
+      found.entry.status = "rejected";
+      this.foldOldSpends(found.conn);
+      return true;
+    });
+  }
+
+  /**
+   * Must succeed before the block of an earlier payment is offered to nodes again. That can publish
+   * it now, so from now on it counts from now, and has to fit into the budget as it is now.
+   */
+  public renewSpend(connectionId: string, reservationId: string): void {
+    this.transact(() => {
+      const conn = this.connections.get(connectionId);
+      if (!conn) throw new NwcPolicyError("UNAUTHORIZED", "Unknown connection");
+      this.assertActiveAndAllowed(conn, "pay");
+      const entry = conn.spends.find((s) => s.id === reservationId);
+      if (!entry) throw new Error("Reservation no longer exists");
+      const others = { ...conn, spends: conn.spends.filter((s) => s !== entry) };
+      if (this.getSpentInWindowRaw(others) + BigInt(entry.amountRaw) > BigInt(conn.budgetRaw)) {
+        throw new NwcPolicyError("QUOTA_EXCEEDED", "Payment exceeds the remaining budget");
+      }
+      entry.ts = Math.max(entry.ts, this.nowSeconds());
+    });
+  }
+
   public listPendingSpends(connectionId?: string): Array<{ connectionId: string; entry: ConnectionSpendEntry }> {
     const out: Array<{ connectionId: string; entry: ConnectionSpendEntry }> = [];
     const targets = connectionId
@@ -825,80 +904,91 @@ export class NwcPolicyStore {
       };
       // Only needed while the outcome is unknown.
       delete conn.spends[idx].block;
-
-      // Fold oldest committed spends into exact persistent buckets/totals so dust payments
-      // can NEVER bypass the rolling budget or drop pending reservations.
-      const now = this.nowSeconds();
-      const periodSec = BUDGET_PERIOD_SECONDS[conn.budgetPeriod];
-      const bucketSize = getBucketSizeSeconds(conn.budgetPeriod);
-
-      const pending: ConnectionSpendEntry[] = [];
-      const committed: ConnectionSpendEntry[] = [];
-      for (const s of conn.spends) {
-        if (s.status === "pending") pending.push(s);
-        else committed.push(s);
-      }
-
-      let spentTotal = BigInt(conn.spentTotalRaw ?? "0");
-      const bucketMap = new Map<number, bigint>();
-      for (const b of conn.spentBuckets ?? []) {
-        if (periodSec !== null && bucketSize !== null && b.bucketStart + bucketSize < now - periodSec) {
-          continue;
-        }
-        bucketMap.set(b.bucketStart, (bucketMap.get(b.bucketStart) ?? 0n) + BigInt(b.amountRaw));
-      }
-
-      const foldedMap = new Map<string, { to: string; amountRaw: string; hash: string }>(
-        Object.entries(conn.foldedIdempotency ?? {})
-      );
-
-      if (committed.length > MAX_SPENDS_PER_CONN) {
-        const overflowCount = committed.length - MAX_SPENDS_PER_CONN;
-        const toFold = committed.splice(0, overflowCount);
-        for (const s of toFold) {
-          if (s.idempotencyKey && s.hash) {
-            foldedMap.set(s.idempotencyKey, { to: s.to, amountRaw: s.amountRaw, hash: s.hash });
-            if (foldedMap.size > MAX_FOLDED_IDEMPOTENCY) {
-              const oldestKey = foldedMap.keys().next().value;
-              if (oldestKey !== undefined) foldedMap.delete(oldestKey);
-            }
-          }
-          if (periodSec === null || bucketSize === null) {
-            spentTotal += BigInt(s.amountRaw);
-          } else if (s.ts >= now - periodSec - bucketSize) {
-            const bStart = Math.floor(s.ts / bucketSize) * bucketSize;
-            bucketMap.set(bStart, (bucketMap.get(bStart) ?? 0n) + BigInt(s.amountRaw));
-          }
-        }
-      }
-
-      const nextBuckets: SpentBucketEntry[] = Array.from(bucketMap.entries())
-        .sort((a, b) => a[0] - b[0])
-        .map(([bucketStart, amt]) => ({ bucketStart, amountRaw: amt.toString() }));
-
-      conn.spends = [...committed, ...pending].sort((a, b) => a.ts - b.ts);
-      conn.spentBuckets = nextBuckets;
-      conn.spentTotalRaw = spentTotal.toString();
-      if (foldedMap.size > 0) {
-        const cleanFolded = Object.create(null) as Record<
-          string,
-          { to: string; amountRaw: string; hash: string }
-        >;
-        for (const [k, v] of foldedMap.entries()) {
-          if (k !== "__proto__" && k !== "constructor" && k !== "prototype") {
-            cleanFolded[k] = v;
-          }
-        }
-        conn.foldedIdempotency = cleanFolded;
-      }
+      this.foldOldSpends(conn);
     });
   }
 
-  /** Frees a pending reservation. Returns false when there was nothing to free. */
+  /**
+   * Folds the oldest finished spends into exact persistent buckets/totals so dust payments
+   * can NEVER bypass the rolling budget or drop pending reservations.
+   */
+  private foldOldSpends(conn: ConnectionPolicy): void {
+    const now = this.nowSeconds();
+    const periodSec = BUDGET_PERIOD_SECONDS[conn.budgetPeriod];
+    const bucketSize = getBucketSizeSeconds(conn.budgetPeriod);
+
+    const pending: ConnectionSpendEntry[] = [];
+    const finished: ConnectionSpendEntry[] = [];
+    for (const s of conn.spends) {
+      if (s.status === "pending") pending.push(s);
+      else finished.push(s);
+    }
+
+    let spentTotal = BigInt(conn.spentTotalRaw ?? "0");
+    const bucketMap = new Map<number, bigint>();
+    for (const b of conn.spentBuckets ?? []) {
+      if (periodSec !== null && bucketSize !== null && b.bucketStart + bucketSize < now - periodSec) {
+        continue;
+      }
+      bucketMap.set(b.bucketStart, (bucketMap.get(b.bucketStart) ?? 0n) + BigInt(b.amountRaw));
+    }
+
+    const foldedMap = new Map<string, FoldedPayment>(
+      Object.entries(conn.foldedIdempotency ?? {})
+    );
+
+    if (finished.length > MAX_SPENDS_PER_CONN) {
+      const overflowCount = finished.length - MAX_SPENDS_PER_CONN;
+      const toFold = finished.splice(0, overflowCount);
+      for (const s of toFold) {
+        if (s.idempotencyKey && s.hash) {
+          foldedMap.set(s.idempotencyKey, {
+            to: s.to,
+            amountRaw: s.amountRaw,
+            hash: s.hash,
+            ...(s.status === "rejected" ? { rejected: true } : {}),
+          });
+          if (foldedMap.size > MAX_FOLDED_IDEMPOTENCY) {
+            const oldestKey = foldedMap.keys().next().value;
+            if (oldestKey !== undefined) foldedMap.delete(oldestKey);
+          }
+        }
+        if (periodSec === null || bucketSize === null) {
+          spentTotal += BigInt(s.amountRaw);
+        } else if (s.ts >= now - periodSec - bucketSize) {
+          const bStart = Math.floor(s.ts / bucketSize) * bucketSize;
+          bucketMap.set(bStart, (bucketMap.get(bStart) ?? 0n) + BigInt(s.amountRaw));
+        }
+      }
+    }
+
+    const nextBuckets: SpentBucketEntry[] = Array.from(bucketMap.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([bucketStart, amt]) => ({ bucketStart, amountRaw: amt.toString() }));
+
+    conn.spends = [...finished, ...pending].sort((a, b) => a.ts - b.ts);
+    conn.spentBuckets = nextBuckets;
+    conn.spentTotalRaw = spentTotal.toString();
+    if (foldedMap.size > 0) {
+      const cleanFolded = Object.create(null) as Record<string, FoldedPayment>;
+      for (const [k, v] of foldedMap.entries()) {
+        if (k !== "__proto__" && k !== "constructor" && k !== "prototype") {
+          cleanFolded[k] = v;
+        }
+      }
+      conn.foldedIdempotency = cleanFolded;
+    }
+  }
+
+  /**
+   * Frees a reservation, budget and idempotency key. One whose block was signed is kept, because the
+   * block can still be published, unless `force` is set: only a person who made sure that the payment
+   * did not happen may do that. Returns false when nothing was freed.
+   */
   public releaseSpend(
     connectionId: string,
     reservationId: string,
-    options: { onlyIfNeverBroadcast?: boolean } = {}
+    options: { force?: boolean } = {}
   ): boolean {
     return this.transact(() => {
       const conn = this.connections.get(connectionId);
@@ -907,8 +997,8 @@ export class NwcPolicyStore {
       const kept = conn.spends.filter(
         (s) =>
           s.id !== reservationId ||
-          s.status !== "pending" ||
-          (options.onlyIfNeverBroadcast === true && s.hash !== undefined)
+          s.status === "committed" ||
+          (s.hash !== undefined && options.force !== true)
       );
       const freed = kept.length < conn.spends.length;
       conn.spends = kept;

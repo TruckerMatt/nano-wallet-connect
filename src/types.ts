@@ -127,15 +127,28 @@ export interface ConnectionSpendEntry {
   ts: number;
   to: string;
   amountRaw: string;
-  status: "pending" | "committed";
+  /**
+   * "rejected": nodes said the block is dead, or it stayed unknown for a whole budget window. Nodes
+   * can lie or be wrong, so it still counts like a payment made at `ts`, and keeps its block.
+   */
+  status: "pending" | "committed" | "rejected";
   hash?: string;
   /** `previous` of the signed block: the chain position it competes for. */
   previous?: string;
-  /** The signed block itself, kept only while its outcome is unknown. */
+  /** The signed block itself, kept until the payment is known to be made. */
   block?: SignedStateBlock;
   /** Set when a reservation without `hash` proves that nothing was broadcast yet. */
   hashBeforeBroadcast?: boolean;
   idempotencyKey?: string;
+}
+
+/** What is left of an old payment, so that its idempotency key keeps working. */
+export interface FoldedPayment {
+  to: string;
+  amountRaw: string;
+  hash: string;
+  /** Not known to be paid. */
+  rejected?: boolean;
 }
 
 export interface SeenRequestEntry {
@@ -166,7 +179,7 @@ export interface ConnectionPolicy {
   spends: ConnectionSpendEntry[];
   spentBuckets?: SpentBucketEntry[];
   spentTotalRaw?: string;
-  foldedIdempotency?: Record<string, { to: string; amountRaw: string; hash: string }>;
+  foldedIdempotency?: Record<string, FoldedPayment>;
   seenIds: SeenRequestEntry[];
 }
 
@@ -222,8 +235,8 @@ export interface NanoSigner {
     to: string;
   }>;
   /**
-   * What became of a block this signer signed. Return "rejected" only when the block can never be
-   * accepted any more. A signer that implements this must always call `onSignedBlock` before
+   * What became of a block this signer signed. Return "rejected" when another block took its place.
+   * The amount stays in the budget either way. A signer that implements this must always call `onSignedBlock` before
    * broadcasting: the host then knows that a reservation without a hash was never sent.
    */
   checkBlockStatus?(

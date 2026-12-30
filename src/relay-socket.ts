@@ -72,6 +72,28 @@ export class RelaySocket {
     this.ws = null;
   }
 
+  /** Delivers what is queued, then closes. Gives up after `timeoutMs`. */
+  public async closeGracefully(timeoutMs: number): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.outbox.length > 0 && !this.closed && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const ws = this.ws;
+    if (ws && this.isOpen() && !this.closed) {
+      this.closed = true;
+      // The relay answers the close frame only after it has read everything sent before it.
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+        ws.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        ws.close();
+      });
+    }
+    this.close();
+  }
+
   private isOpen(): boolean {
     return this.ws?.readyState === WebSocket.OPEN;
   }

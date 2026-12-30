@@ -24,8 +24,9 @@ SUBCOMMANDS:
   wallet                         Start a policy-enforcing NWC wallet host daemon
   pair                           Create a scoped connection pairing URI (nwc-nano://)
   revoke --id <nwc_...>          Revoke an existing connection
-  release-pending --id <nwc_...> --reservation <res_...>
-                                 Free the budget held by a payment you checked was never made
+  release-pending --id <nwc_...> --reservation <res_...> [--force]
+                                 Free the budget held by a payment that was never made. If it may
+                                 have been made, only with --force, after checking the account
   list                           List connections & remaining budgets (no secrets)
   info                           Client: call get_info using NWC_URI env var
   balance                        Client: call get_balance using NWC_URI env var
@@ -135,6 +136,7 @@ async function main() {
   let rpcUrl = DEFAULT_RPC_URL;
   let workUrl: string | undefined;
   let devPow = false;
+  let force = false;
   let accountIndex = 0;
   let address: string | undefined;
   let name: string | undefined;
@@ -159,6 +161,10 @@ async function main() {
     }
     if (arg === "--dev-pow") {
       devPow = true;
+      continue;
+    }
+    if (arg === "--force") {
+      force = true;
       continue;
     }
     if (arg === "--trust-proxy") {
@@ -346,9 +352,10 @@ async function main() {
   if (cmd === "list") {
     if (!stateFile) throw new Error("--state-file is required for 'list'");
     const policy = new NwcPolicyStore({ stateFile });
-    const pendingPayments = policy.listPendingSpends().map(({ connectionId, entry }) => ({
+    const pendingPayments = policy.listUnsettledSpends().map(({ connectionId, entry }) => ({
       connectionId,
       reservation: entry.id,
+      status: entry.status,
       to: entry.to,
       amountRaw: entry.amountRaw,
       ts: entry.ts,
@@ -364,8 +371,23 @@ async function main() {
       throw new Error("--id and --reservation are required for 'release-pending' (see 'list')");
     }
     const policy = new NwcPolicyStore({ stateFile });
-    if (!policy.releaseSpend(connId, reservationId)) {
-      throw new Error(`No pending reservation ${reservationId} on ${connId}`);
+    const entry = policy.get(connId)?.spends.find((s) => s.id === reservationId);
+    if (!entry || entry.status === "committed") {
+      throw new Error(`No unsettled payment ${reservationId} on ${connId}`);
+    }
+    if (entry.hash || !entry.hashBeforeBroadcast) {
+      const risk =
+        `This payment may have been made${entry.hash ? ` (block ${entry.hash})` : ""}, and a node that ` +
+        "has its block can still publish it. Releasing it lets the app spend the amount again.";
+      if (!force) {
+        throw new Error(
+          `${risk} Check the account's history first; repeat with --force if it is not there.`
+        );
+      }
+      console.warn(`[nano-nwc] Warning: ${risk}`);
+    }
+    if (!policy.releaseSpend(connId, reservationId, { force })) {
+      throw new Error(`${reservationId} changed meanwhile; look at 'list' again`);
     }
     console.log(JSON.stringify({ released: reservationId }));
     return;

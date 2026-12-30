@@ -1,11 +1,15 @@
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
+import { WebSocketServer, type WebSocket } from "ws";
 import { computeStateBlockHash } from "../src/blake2b";
 import { NwcClient, NwcClientError } from "../src/client";
+import { encryptEnvelope } from "../src/crypto";
 import { AmbiguousBroadcastError } from "../src/nano-signer";
 import { block } from "../src/nano-web";
 import { NwcPolicyStore } from "../src/policy";
 import { createNwcRelay, type NwcRelayInstance } from "../src/relay";
-import type { NanoSigner } from "../src/types";
+import type { ConnectionPolicy, NanoSigner } from "../src/types";
 import { NwcWalletHost, type NwcWalletHostOptions } from "../src/wallet-host";
 import { ACCT, fakeSigner, Ledger, RECIPIENT, rpcSigner, sleep, XNO } from "./helpers";
 
@@ -115,15 +119,16 @@ describe("payments against lying or failing nodes", () => {
     expect(err.blockHash).toBe(computeStateBlockHash(published as never));
   });
 
-  it("releases the budget only when every tried node rejects the block itself", async () => {
+  it("keeps a payment in the budget even when every node rejects the block itself", async () => {
     const ledger = new Ledger(XNO);
     let answer: Record<string, unknown> = { error: "Block work is less than threshold" };
     const signer = rpcSigner(ledger, (b) => (b.action === "process" ? answer : undefined));
     const { host, policy, connect } = await setup(signer);
     host.start();
     const client = connect();
-    expect((await failure(client.pay(PAY))).code).toBe("INTERNAL_ERROR");
-    expect(policy.listPendingSpends()).toHaveLength(0);
+    expect((await failure(client.pay(PAY))).code).toBe("OUTCOME_UNKNOWN");
+    expect(policy.listPublic()[0].spentInWindowXno).toBe("0.01");
+    expect(policy.listUnsettledSpends()[0].entry).toMatchObject({ status: "rejected" });
     for (const error of ["Fork", "Old block", "Gap previous block", "account not found", ""]) {
       answer = { error };
       await expect(signer.send({ to: RECIPIENT, amountRaw: 1n })).rejects.toBeInstanceOf(
@@ -191,6 +196,7 @@ describe("payments whose outcome is unknown", () => {
     expect(await next.reconcilePendingSpends()).toEqual({
       confirmed: 1,
       released: 0,
+      rejected: 0,
       stillPending: 0,
     });
     next.start();
@@ -220,7 +226,7 @@ describe("payments whose outcome is unknown", () => {
     expect(policy.listPendingSpends()).toHaveLength(0);
   });
 
-  it("releases a dead payment only once another of our blocks was confirmed in its place", async () => {
+  it("stops looking a payment up once another block was confirmed in its place, but keeps counting it", async () => {
     const ledger = new Ledger(XNO);
     let drop = true;
     let confirmed = "false";
@@ -241,8 +247,9 @@ describe("payments whose outcome is unknown", () => {
     await client.pay({ ...PAY, amountXno: "0.004" });
     expect(await host.reconcilePendingSpends()).toMatchObject({ stillPending: 1 });
     confirmed = "true";
-    expect(await host.reconcilePendingSpends()).toMatchObject({ released: 1 });
+    expect(await host.reconcilePendingSpends()).toMatchObject({ rejected: 1 });
     expect(policy.listPendingSpends()).toHaveLength(0);
+    expect(policy.listPublic()[0].spentInWindowXno).toBe("0.019");
   });
 
   it("keeps the reservation when a node merely hides our block behind its successor", async () => {
@@ -288,6 +295,7 @@ describe("payments whose outcome is unknown", () => {
     expect(await host.reconcilePendingSpends()).toEqual({
       confirmed: 0,
       released: 1,
+      rejected: 0,
       stillPending: 1,
     });
     expect(policy.listPendingSpends()[0].entry.id).toBe(old);
@@ -307,5 +315,219 @@ describe("payments whose outcome is unknown", () => {
     expect((await failure(connect(1500).pay(PAY))).code).toBe("REVOKED");
     expect(ledger.sends).toEqual([]);
     expect(policy.listPendingSpends()).toEqual([]);
+  });
+});
+
+describe("a node that publishes payments it denies", () => {
+  const BUDGET = (3n * XNO) / 100n;
+  const total = (ledger: Ledger) => ledger.sends.reduce((sum, s) => sum + s.amountRaw, 0n);
+
+  it.each([
+    ["alone", "https://node-a.test"],
+    ["with an honest node that sees blocks late", "https://node-a.test,https://node-b.test"],
+  ])("cannot exceed the budget by claiming a rejection, %s", async (_name, urls) => {
+    const ledger = new Ledger(XNO);
+    let hidden = "";
+    const signer = rpcSigner(
+      ledger,
+      (body, url) => {
+        if (body.action === "account_info") hidden = ""; // seen by the time of the next payment
+        if (body.action === "block_info" && body.hash === hidden) return { error: "Block not found" };
+        if (body.action !== "process") return undefined;
+        const hash = computeStateBlockHash(body.block)!;
+        if (url.includes("node-b")) return hash === hidden ? { hash } : undefined;
+        hidden = hash;
+        ledger.process(body.block);
+        return { error: "Bad signature" };
+      },
+      urls
+    );
+    const { host, policy, connect } = await setup(signer);
+    host.start();
+    const client = connect();
+    for (let i = 0; i < 12; i++) await client.pay(PAY).catch(() => undefined);
+    await host.reconcilePendingSpends();
+    expect(total(ledger)).toBe(BUDGET);
+    expect(BigInt(policy.listPublic()[0].spentInWindowRaw)).toBe(BUDGET);
+  });
+
+  it.each([
+    ["alone", "https://node-a.test"],
+    ["with an honest node that is too slow to take blocks", "https://node-a.test,https://node-b.test"],
+  ])("cannot exceed the budget by swapping a fork, %s", async (_name, urls) => {
+    const ledger = new Ledger(XNO);
+    let held: Record<string, string> | undefined;
+    let decoy: { hash: string; contents: Record<string, string> } | undefined;
+    const signer = rpcSigner(
+      ledger,
+      (body, url) => {
+        if (url.includes("node-b")) return body.action === "process" ? "timeout" : undefined;
+        if (body.action === "process") {
+          if (!held) {
+            held = body.block;
+            return "timeout";
+          }
+          decoy = { hash: computeStateBlockHash(body.block)!, contents: body.block };
+          return { hash: decoy.hash };
+        }
+        if (decoy && body.action === "account_info") return { frontier: decoy.hash, balance: "1" };
+        if (decoy && body.action === "block_info" && body.hash === decoy.hash) {
+          return { confirmed: "true", contents: decoy.contents };
+        }
+        return undefined;
+      },
+      urls
+    );
+    const { host, policy, connect } = await setup(signer);
+    host.start();
+    const client = connect();
+    for (let round = 0; round < 10; round++) {
+      held = decoy = undefined;
+      await client.pay(PAY).catch(() => undefined);
+      await client.pay({ to: RECIPIENT, amountRaw: "1" }).catch(() => undefined);
+      await host.reconcilePendingSpends();
+      if (held) ledger.process(held);
+    }
+    expect(ledger.sends.length).toBeGreaterThan(0);
+    expect(total(ledger)).toBeLessThanOrEqual(BUDGET);
+    expect(BigInt(policy.listPublic()[0].spentInWindowRaw)).toBeGreaterThanOrEqual(total(ledger));
+  });
+
+  it("gets the identical block again when the app retries a rejected payment", async () => {
+    const ledger = new Ledger(XNO);
+    let deny = true;
+    const signer = rpcSigner(ledger, (body) =>
+      deny && body.action === "process" ? { error: "Bad signature" } : undefined
+    );
+    const { host, policy, connect } = await setup(signer);
+    host.start();
+    const client = connect();
+    await failure(client.pay({ ...PAY, idempotencyKey: "order" }));
+    const { hash } = policy.listUnsettledSpends()[0].entry;
+    deny = false;
+    expect((await client.pay({ ...PAY, idempotencyKey: "order" })).hash).toBe(hash);
+    expect(ledger.sends.map((s) => s.hash)).toEqual([hash]);
+    expect(policy.listPublic()[0].spentInWindowXno).toBe("0.01");
+  });
+
+  it("cannot pass off an older block of ours as the frontier", async () => {
+    const ledger = new Ledger(XNO);
+    const older = ledger.blocks.get(ledger.frontier)!;
+    await rpcSigner(ledger).send({ to: RECIPIENT, amountRaw: XNO / 2n });
+    const signer = rpcSigner(ledger, (body) =>
+      body.action === "block_info" ? { confirmed: "true", contents: older } : undefined
+    );
+    await expect(signer.send({ to: RECIPIENT, amountRaw: 1n })).rejects.toThrow(/verif/i);
+    expect(ledger.sends).toHaveLength(1);
+  });
+});
+
+describe("answers that must not make an app pay twice", () => {
+  it("answers a payment that a graceful restart interrupts", async () => {
+    const paid: unknown[] = [];
+    const { host, makeHost, connect } = await setup(fakeSigner(paid, 200));
+    host.start();
+    const client = connect();
+    await client.getInfo();
+    const answer = client.pay(PAY);
+    answer.catch(() => undefined);
+    await sleep(80);
+    await host.close();
+    makeHost().start();
+    expect((await answer).hash).toMatch(/1$/);
+    expect(paid).toHaveLength(1);
+  });
+
+  /** A relay that shows every envelope to `route`, which returns what to deliver instead. */
+  async function customRelay(route: (envelope: any) => any[]) {
+    const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+    await once(server, "listening");
+    const subscribers = new Map<string, Set<WebSocket>>();
+    server.on("connection", (ws) =>
+      ws.on("message", (data) => {
+        const msg = JSON.parse(data.toString());
+        if (msg.action === "subscribe") {
+          subscribers.set(msg.pub, (subscribers.get(msg.pub) ?? new Set()).add(ws));
+          ws.send(JSON.stringify({ type: "subscribed", pub: msg.pub }));
+        } else if (msg.action === "send") {
+          for (const envelope of route(msg.envelope)) {
+            for (const s of subscribers.get(envelope.to) ?? []) {
+              s.send(JSON.stringify({ type: "envelope", envelope }));
+            }
+          }
+        }
+      })
+    );
+    cleanup.push(() => {
+      for (const c of server.clients) c.terminate();
+      server.close();
+    });
+    return `ws://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  }
+
+  it("repeats the receipt when the relay delivers a request twice and loses the first answer", async () => {
+    const paid: unknown[] = [];
+    let answers = 0;
+    const url = await customRelay((e) =>
+      e.dir === "req" ? [e, e] : ++answers === 1 ? [] : [e]
+    );
+    const { host, connect } = await setup(fakeSigner(paid), { defaultRelayUrl: url });
+    host.start();
+    const receipt = await connect().pay(PAY);
+    expect(receipt).toMatchObject({ idempotentReplay: true, hash: "1".padStart(64, "0") });
+    expect(paid).toHaveLength(1);
+  });
+
+  it.each([
+    ["REPLAY_DETECTED", 0, { error: { code: "REPLAY_DETECTED", message: "Duplicate request" } }],
+    ["a response from another time", -1000, { result: {} }],
+    ["a malformed response", 0, { result: "paid" }],
+  ])("reports %s as an unknown outcome", async (_name, skew, payload) => {
+    const ctx: { conn?: ConnectionPolicy } = {};
+    const url = await customRelay((e) => [
+      encryptEnvelope({
+        privHex: ctx.conn!.walletPrivHex,
+        fromPubHex: ctx.conn!.walletPubHex,
+        toPubHex: ctx.conn!.clientPubHex,
+        dir: "res",
+        id: e.id,
+        ts: Math.floor(Date.now() / 1000) + skew,
+        payload,
+      }),
+    ]);
+    const { policy, connect, id } = await setup(fakeSigner(), { defaultRelayUrl: url });
+    ctx.conn = policy.get(id);
+    const err = await failure(connect().pay({ ...PAY, idempotencyKey: "order" }));
+    expect(err).toMatchObject({ code: "OUTCOME_UNKNOWN", idempotencyKey: "order" });
+    expect(err.message).toMatch(/idempotency/i);
+  });
+
+  it("does not say that an expired retry did nothing when the first attempt may have paid", async () => {
+    let ahead = 0;
+    const signer = rpcSigner(new Ledger(XNO), (b) => (b.action === "process" ? "timeout" : undefined));
+    const { host, connect } = await setup(signer, {
+      nowSeconds: () => Math.floor(Date.now() / 1000) + ahead,
+    });
+    host.start();
+    const client = connect(1500);
+    await failure(client.pay({ ...PAY, idempotencyKey: "order" }));
+    ahead = 10;
+    expect((await failure(client.pay({ ...PAY, idempotencyKey: "order" }))).code).toBe(
+      "OUTCOME_UNKNOWN"
+    );
+    expect((await failure(client.pay({ ...PAY, idempotencyKey: "other" }))).code).toBe(
+      "REQUEST_EXPIRED"
+    );
+  });
+
+  it("does not run two hosts on one policy store", async () => {
+    const { host, makeHost } = await setup(fakeSigner());
+    host.start();
+    const second = makeHost();
+    expect(() => second.start()).toThrow(/already running/i);
+    await second.close();
+    expect(() => makeHost().start()).toThrow(/already running/i);
+    await host.close();
+    makeHost().start();
   });
 });
