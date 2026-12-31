@@ -92,6 +92,8 @@ describe("state file shared by several processes", () => {
   it("never loses a pairing or a revocation while a daemon keeps writing", async () => {
     const busy = pair(new NwcPolicyStore({ stateFile })).connectionId;
     const daemon = await startChild("daemon", stateFile, busy);
+    // The loop below never pauses, and can keep the lock from a daemon that has not written yet.
+    while (!daemon.output().includes("wrote")) await once(daemon.child.stdout!, "data");
     const revoked: string[] = [];
     for (let i = 0; i < 60; i++) {
       // A new store each time, like one `nano-nwc` run after another.
@@ -103,7 +105,10 @@ describe("state file shared by several processes", () => {
     expect(daemon.output()).not.toContain("error");
     const final = new NwcPolicyStore({ stateFile });
     expect(revoked.filter((id) => final.get(id)?.revoked !== true)).toEqual([]);
-    expect(final.get(busy)!.seenIds.length).toBeGreaterThan(0);
+    const written = [...daemon.output().matchAll(/wrote (\S+);/g)].map((m) => m[1]);
+    expect(written.length).toBeGreaterThan(0);
+    const kept = new Set(final.get(busy)!.seenIds.map((e) => e.id));
+    expect(written.filter((id) => !kept.has(id))).toEqual([]);
   }, 40_000);
 
   it("carries on at once after a process died holding the lock", async () => {
