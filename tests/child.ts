@@ -11,11 +11,9 @@ if (mode === "daemon") {
   const tick = () => {
     for (let i = 0; i < 5; i++) {
       try {
-        store.checkAndRecordRequestId(
-          connectionId,
-          randomUUID(),
-          Math.floor(Date.now() / 1000)
-        );
+        const id = randomUUID();
+        store.checkAndRecordRequestId(connectionId, id, Math.floor(Date.now() / 1000));
+        console.log(`wrote ${id};`);
       } catch (err) {
         // The replay window fills up after 1000 requests; a plain save writes the file too.
         if (!/capacity/i.test(String(err))) console.log(`error ${String(err)}`);
