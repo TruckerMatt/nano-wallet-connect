@@ -80,6 +80,8 @@ export interface NwcEnvelope {
 export interface NwcRequestPayload {
   method: NwcMethod;
   params?: Record<string, unknown>;
+  /** Unix seconds after which the wallet must not start executing the request. */
+  expiresAt?: number;
 }
 
 export type NwcErrorCode =
@@ -93,6 +95,9 @@ export type NwcErrorCode =
   | "INSUFFICIENT_BALANCE"
   | "INVALID_PARAMS"
   | "REPLAY_DETECTED"
+  | "REQUEST_EXPIRED"
+  | "OUTCOME_UNKNOWN"
+  | "TRY_AGAIN"
   | "INTERNAL_ERROR"
   | "TIMEOUT";
 
@@ -107,14 +112,44 @@ export interface NwcResponsePayload {
   error?: NwcErrorObject;
 }
 
+export interface SignedStateBlock {
+  type: "state";
+  account: string;
+  previous: string;
+  representative: string;
+  balance: string;
+  link: string;
+  signature: string;
+  work: string;
+}
+
 export interface ConnectionSpendEntry {
   id: string;
   ts: number;
   to: string;
   amountRaw: string;
-  status: "pending" | "committed";
+  /**
+   * "rejected": nodes said the block is dead, or it stayed unknown for a whole budget window. Nodes
+   * can lie or be wrong, so it still counts like a payment made at `ts`, and keeps its block.
+   */
+  status: "pending" | "committed" | "rejected";
   hash?: string;
+  /** `previous` of the signed block: the chain position it competes for. */
+  previous?: string;
+  /** The signed block itself, kept until the payment is known to be made. */
+  block?: SignedStateBlock;
+  /** Set when a reservation without `hash` proves that nothing was broadcast yet. */
+  hashBeforeBroadcast?: boolean;
   idempotencyKey?: string;
+}
+
+/** What is left of an old payment, so that its idempotency key keeps working. */
+export interface FoldedPayment {
+  to: string;
+  amountRaw: string;
+  hash: string;
+  /** Not known to be paid. */
+  rejected?: boolean;
 }
 
 export interface SeenRequestEntry {
@@ -145,7 +180,9 @@ export interface ConnectionPolicy {
   spends: ConnectionSpendEntry[];
   spentBuckets?: SpentBucketEntry[];
   spentTotalRaw?: string;
-  foldedIdempotency?: Record<string, { to: string; amountRaw: string; hash: string }>;
+  foldedIdempotency?: Record<string, FoldedPayment>;
+  /** Blocks of old payments that were made, newest last: no other payment may claim them. */
+  foldedHashes?: string[];
   seenIds: SeenRequestEntry[];
 }
 
@@ -188,11 +225,30 @@ export interface NanoSigner {
   }>;
   send(
     params: { to: string; amountRaw: bigint },
-    options?: { assertCanBroadcast?: () => void }
+    options?: {
+      /** Throws when the payment must no longer happen. Call it right before signing. */
+      assertCanBroadcast?: () => void;
+      /**
+       * Persists the signed block. Must be called before broadcasting; if it throws, do not broadcast.
+       * It throws when the block already belongs to another payment.
+       */
+      onSignedBlock?: (hash: string, previous: string, block?: SignedStateBlock) => void;
+    }
   ): Promise<{
     hash: string;
     amountRaw: string;
     amountXno: string;
     to: string;
   }>;
+  /**
+   * What became of a block this signer signed. Return "rejected" when another block took its place.
+   * The amount stays in the budget either way. A signer that implements this must always call `onSignedBlock` before
+   * broadcasting: the host then knows that a reservation without a hash was never sent.
+   */
+  checkBlockStatus?(
+    expectedHash: string,
+    previousFrontier?: string
+  ): Promise<"confirmed" | "rejected" | "unknown">;
+  /** Broadcasts exactly this already signed block again. */
+  rebroadcast?(block: SignedStateBlock): Promise<"confirmed" | "unknown">;
 }

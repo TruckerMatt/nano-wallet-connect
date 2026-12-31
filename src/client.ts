@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import WebSocket from "ws";
 import { decryptEnvelope, encryptEnvelope, parsePairingUri } from "./crypto";
+import { startHeartbeat } from "./heartbeat";
 import type {
   NwcEnvelope,
   NwcErrorCode,
@@ -12,9 +13,12 @@ const MAX_WS_PAYLOAD_BYTES = 32 * 1024;
 
 export class NwcClientError extends Error {
   public readonly code: NwcErrorCode;
-  constructor(code: NwcErrorCode, message: string) {
+  /** On a failed `pay`: the key that makes a retry safe, whether you passed it or it was generated. */
+  public readonly idempotencyKey?: string;
+  constructor(code: NwcErrorCode, message: string, idempotencyKey?: string) {
     super(message);
     this.code = code;
+    this.idempotencyKey = idempotencyKey;
   }
 }
 
@@ -105,6 +109,7 @@ export class NwcClient {
 
       ws.on("open", () => {
         if (this.ws !== ws) return;
+        startHeartbeat(ws);
         try {
           ws.send(JSON.stringify({ action: "subscribe", pub: this.clientPubHex }));
         } catch (err) {
@@ -173,12 +178,18 @@ export class NwcClient {
 
     const pending = this.pending.get(env.id);
     if (!pending) return;
+    // An answer that cannot be used says nothing about whether a payment was made. Wallets up to
+    // v0.1.0 also answer REPLAY_DETECTED to a second delivery of a request that they did execute.
+    const fail = (code: NwcErrorCode, message: string, unusable = true) =>
+      pending.reject(
+        new NwcClientError(unusable && pending.method === "pay" ? "OUTCOME_UNKNOWN" : code, message)
+      );
 
     const now = this.nowSeconds();
     if (Math.abs(now - env.ts) > this.maxClockSkewSec) {
       this.pending.delete(env.id);
       clearTimeout(pending.timer);
-      pending.reject(new NwcClientError("REPLAY_DETECTED", "Response timestamp outside clock-skew window"));
+      fail("REPLAY_DETECTED", "Response timestamp outside clock-skew window");
       return;
     }
 
@@ -186,11 +197,11 @@ export class NwcClient {
     clearTimeout(pending.timer);
 
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-      pending.reject(new NwcClientError("INTERNAL_ERROR", "Malformed wallet response"));
+      fail("INTERNAL_ERROR", "Malformed wallet response");
       return;
     }
     if (payload.resultType !== undefined && payload.resultType !== pending.method) {
-      pending.reject(new NwcClientError("INTERNAL_ERROR", "Response resultType mismatch"));
+      fail("INTERNAL_ERROR", "Response resultType mismatch");
       return;
     }
     if (payload.error !== undefined) {
@@ -201,19 +212,15 @@ export class NwcClient {
         typeof (errObj as { code?: unknown }).code === "string" &&
         typeof (errObj as { message?: unknown }).message === "string"
       ) {
-        pending.reject(
-          new NwcClientError(
-            (errObj as { code: NwcErrorCode }).code,
-            (errObj as { message: string }).message
-          )
-        );
+        const { code, message } = errObj as { code: NwcErrorCode; message: string };
+        fail(code, message, code === "REPLAY_DETECTED");
       } else {
-        pending.reject(new NwcClientError("INTERNAL_ERROR", "Malformed wallet error object"));
+        fail("INTERNAL_ERROR", "Malformed wallet error object");
       }
       return;
     }
     if (!payload.result || typeof payload.result !== "object" || Array.isArray(payload.result)) {
-      pending.reject(new NwcClientError("INTERNAL_ERROR", "Malformed wallet result object"));
+      fail("INTERNAL_ERROR", "Malformed wallet result object");
       return;
     }
     pending.resolve(payload.result);
@@ -229,14 +236,20 @@ export class NwcClient {
     }
 
     const id = randomBytes(16).toString("hex");
+    const now = this.nowSeconds();
     const env = encryptEnvelope({
       privHex: this.#clientPrivHex,
       fromPubHex: this.clientPubHex,
       toPubHex: this.walletPubHex,
       dir: "req",
       id,
-      ts: this.nowSeconds(),
-      payload: { method, ...(params ? { params } : {}) },
+      ts: now,
+      payload: {
+        method,
+        ...(params ? { params } : {}),
+        // After our timeout nobody is waiting any more, so the wallet must not start by then.
+        expiresAt: now + Math.ceil(this.timeoutMs / 1000),
+      },
     });
 
     return new Promise<Record<string, unknown>>((resolve, reject) => {
@@ -264,13 +277,35 @@ export class NwcClient {
     return this.request("get_balance");
   }
 
-  public pay(params: {
+  /**
+   * Pays once per idempotency key; a random key is used when none is given. A failure carries the
+   * key as `err.idempotencyKey`. With code TIMEOUT or OUTCOME_UNKNOWN the payment may have been
+   * made: call `pay` again only with that key.
+   */
+  public async pay(params: {
     to: string;
     amountXno?: string;
     amountRaw?: string;
     idempotencyKey?: string;
-  }) {
-    return this.request("pay", params);
+  }): Promise<Record<string, unknown>> {
+    const idempotencyKey =
+      params.idempotencyKey?.trim() || `auto_${randomBytes(16).toString("hex")}`;
+    // A failure to connect is reported as it is: nothing was asked of the wallet yet.
+    await this.connect();
+    try {
+      return await this.request("pay", { ...params, idempotencyKey });
+    } catch (err) {
+      const code = err instanceof NwcClientError ? err.code : "OUTCOME_UNKNOWN";
+      const message = err instanceof Error ? err.message : String(err);
+      const unknown = code === "TIMEOUT" || code === "OUTCOME_UNKNOWN";
+      throw new NwcClientError(
+        code,
+        unknown
+          ? `${message}. The payment may have been made; retry only with idempotency key ${idempotencyKey}`
+          : message,
+        idempotencyKey
+      );
+    }
   }
 
   public makeInvoice(params?: { amountXno?: string; amountRaw?: string }) {

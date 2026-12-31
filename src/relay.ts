@@ -2,6 +2,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import WebSocket, { WebSocketServer } from "ws";
 import { isValidNwcEnvelope } from "./crypto";
+import { DEFAULT_HEARTBEAT_MS, startHeartbeat } from "./heartbeat";
 import { HEX_64_RE, type NwcEnvelope } from "./types";
 
 const DEFAULT_MAX_PAYLOAD_BYTES = 16 * 1024;
@@ -28,6 +29,14 @@ export interface NwcRelayOptions {
   maxConnections?: number;
   maxConnectionsPerIp?: number;
   rateLimitPerSec?: number;
+  /**
+   * Count connections by the last X-Forwarded-For address, the one the reverse proxy itself added.
+   * Enable only when clients cannot reach the relay except through that proxy (default false).
+   */
+  trustProxy?: boolean;
+  /** Public host names the reverse proxy passes on in the Host header. */
+  allowedHosts?: string[];
+  heartbeatMs?: number;
   nowMs?: () => number;
 }
 
@@ -48,25 +57,29 @@ function isLoopbackHostname(hostname: string): boolean {
   return h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1";
 }
 
-function isValidHostHeader(req: IncomingMessage): boolean {
-  if (typeof req.headers.host !== "string" || !req.headers.host.trim()) {
-    return false;
-  }
+function requestHostname(req: IncomingMessage): string | null {
+  if (typeof req.headers.host !== "string" || !req.headers.host.trim()) return null;
   try {
-    const reqHostName = new URL(`http://${req.headers.host}`).hostname;
-    return isLoopbackHostname(reqHostName);
+    return new URL(`http://${req.headers.host}`).hostname.toLowerCase();
   } catch {
-    return false;
+    return null;
   }
 }
 
-function isValidOriginHeaderForLoopback(req: IncomingMessage): boolean {
+function getClientIp(req: IncomingMessage, trustProxy: boolean): string {
+  if (trustProxy) {
+    // Earlier entries come from the client and can be anything.
+    const last = String(req.headers["x-forwarded-for"] ?? "").split(",").pop()!.trim();
+    if (last) return last.toLowerCase();
+  }
+  return req.socket.remoteAddress ?? "unknown";
+}
+
+function isLoopbackOrigin(req: IncomingMessage): boolean {
   const origin = req.headers.origin;
   if (origin === undefined) return true;
-  if (typeof origin !== "string" || !origin.trim()) return false;
   try {
-    const parsed = new URL(origin);
-    return isLoopbackHostname(parsed.hostname);
+    return isLoopbackHostname(new URL(origin).hostname);
   } catch {
     return false;
   }
@@ -82,6 +95,8 @@ interface BufferedEnvelope {
   dedupKey: string;
   approxBytes: number;
   expiresAtMs: number;
+  /** Address of the socket that sent it. */
+  source: string;
 }
 
 interface SocketState {
@@ -111,8 +126,23 @@ export async function createNwcRelay(
   const maxConnections = options.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
   const maxConnectionsPerIp = options.maxConnectionsPerIp ?? DEFAULT_MAX_CONNECTIONS_PER_IP;
   const rateLimitPerSec = options.rateLimitPerSec ?? DEFAULT_RATE_LIMIT_PER_SEC;
+  const trustProxy = options.trustProxy === true;
+  const allowedHosts = new Set(
+    (options.allowedHosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean)
+  );
+  const heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
   const nowMs = options.nowMs ?? (() => Date.now());
   const boundToLoopback = isLoopbackHostname(host);
+  const checkHost = boundToLoopback || allowedHosts.size > 0;
+
+  /** Refuses DNS rebinding, and web pages reaching a local relay through its loopback name. */
+  const isAllowedRequest = (req: IncomingMessage, checkOrigin: boolean): boolean => {
+    if (!checkHost) return true;
+    const name = requestHostname(req);
+    if (name === null) return false;
+    if (allowedHosts.has(name)) return true;
+    return isLoopbackHostname(name) && (!checkOrigin || isLoopbackOrigin(req));
+  };
 
   const subscribersByPub = new Map<string, Set<WebSocket>>();
   const socketStates = new Map<WebSocket, SocketState>();
@@ -135,6 +165,39 @@ export async function createNwcRelay(
         buffersByPub.set(pub, fresh);
       }
     }
+  };
+
+  /**
+   * Makes room by dropping the oldest envelope of the address that holds the most, so that somebody
+   * flooding the relay (or one known key) pushes out their own envelopes and not other people's.
+   */
+  const evictOne = (incomingSource: string, onlyPub?: string) => {
+    const scope: Array<[string, BufferedEnvelope[]]> =
+      onlyPub === undefined
+        ? Array.from(buffersByPub.entries())
+        : [[onlyPub, buffersByPub.get(onlyPub) ?? []]];
+    const counts = new Map<string, number>();
+    for (const [, entries] of scope) {
+      for (const e of entries) counts.set(e.source, (counts.get(e.source) ?? 0) + 1);
+    }
+    let heaviest = incomingSource;
+    for (const [source, n] of counts) {
+      if (n > (counts.get(heaviest) ?? 0)) heaviest = source;
+    }
+    let victimPub: string | undefined;
+    let victim: BufferedEnvelope | undefined;
+    for (const [pub, entries] of scope) {
+      const oldest = entries.find((e) => e.source === heaviest);
+      if (oldest && (!victim || oldest.expiresAtMs < victim.expiresAtMs)) {
+        victim = oldest;
+        victimPub = pub;
+      }
+    }
+    if (!victim || victimPub === undefined) return;
+    const rest = buffersByPub.get(victimPub)!.filter((e) => e !== victim);
+    if (rest.length > 0) buffersByPub.set(victimPub, rest);
+    else buffersByPub.delete(victimPub);
+    totalBufferBytes = Math.max(0, totalBufferBytes - victim.approxBytes);
   };
 
   const cleanupTimer = setInterval(() => pruneBuffers(nowMs()), Math.min(30_000, bufferTtlMs));
@@ -192,7 +255,7 @@ export async function createNwcRelay(
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("Cache-Control", "no-store");
 
-    if (boundToLoopback && !isValidHostHeader(req)) {
+    if (!isAllowedRequest(req, false)) {
       res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ error: "Invalid Host header (DNS rebinding protection)" }));
       return;
@@ -236,12 +299,12 @@ export async function createNwcRelay(
       socket.destroy();
       return;
     }
-    if (boundToLoopback && (!isValidHostHeader(req) || !isValidOriginHeaderForLoopback(req))) {
+    if (!isAllowedRequest(req, true)) {
       socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }
-    const ip = req.socket.remoteAddress ?? "unknown";
+    const ip = getClientIp(req, trustProxy);
     const ipCount = connectionsByIp.get(ip) ?? 0;
     if (socketStates.size >= maxConnections || ipCount >= maxConnectionsPerIp) {
       socket.write("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
@@ -254,7 +317,7 @@ export async function createNwcRelay(
   });
 
   wss.on("connection", (ws, req) => {
-    const ip = req.socket.remoteAddress ?? "unknown";
+    const ip = getClientIp(req, trustProxy);
     connectionsByIp.set(ip, (connectionsByIp.get(ip) ?? 0) + 1);
     const state: SocketState = {
       ip,
@@ -264,6 +327,7 @@ export async function createNwcRelay(
       lastRefillMs: nowMs(),
     };
     socketStates.set(ws, state);
+    startHeartbeat(ws, heartbeatMs);
 
     ws.on("message", (data, isBinary) => {
       if (isBinary) {
@@ -390,40 +454,30 @@ export async function createNwcRelay(
         const approxBytes = Buffer.byteLength(JSON.stringify(env), "utf8");
 
         pruneBuffers(now);
-        // Enforce global byte cap by evicting oldest keys when needed.
-        while (totalBufferBytes + approxBytes > maxTotalBufferBytes && buffersByPub.size > 0) {
-          const oldestKey = buffersByPub.keys().next().value;
-          if (oldestKey === undefined) break;
-          const evicted = buffersByPub.get(oldestKey) ?? [];
-          for (const e of evicted) totalBufferBytes = Math.max(0, totalBufferBytes - e.approxBytes);
-          buffersByPub.delete(oldestKey);
-        }
-        if (!buffersByPub.has(env.to) && buffersByPub.size >= maxBufferedKeys) {
-          const oldestKey = buffersByPub.keys().next().value;
-          if (oldestKey !== undefined) {
-            const evicted = buffersByPub.get(oldestKey) ?? [];
-            for (const e of evicted) totalBufferBytes = Math.max(0, totalBufferBytes - e.approxBytes);
-            buffersByPub.delete(oldestKey);
+        const already = (buffersByPub.get(env.to) ?? []).some((e) => e.dedupKey === dedupKey);
+        const canBuffer =
+          maxBufferedPerKey >= 1 && maxBufferedKeys >= 1 && approxBytes <= maxTotalBufferBytes;
+        if (!already && canBuffer) {
+          while ((buffersByPub.get(env.to)?.length ?? 0) >= maxBufferedPerKey) {
+            evictOne(state.ip, env.to);
           }
-        }
-
-        if (totalBufferBytes + approxBytes <= maxTotalBufferBytes) {
-          const existing = buffersByPub.get(env.to) ?? [];
-          const already = existing.some((e) => e.dedupKey === dedupKey);
-          if (!already) {
-            existing.push({
-              envelope: env,
-              dedupKey,
-              approxBytes,
-              expiresAtMs: now + bufferTtlMs,
-            });
-            totalBufferBytes += approxBytes;
-            while (existing.length > maxBufferedPerKey) {
-              const dropped = existing.shift();
-              if (dropped) totalBufferBytes = Math.max(0, totalBufferBytes - dropped.approxBytes);
-            }
-            buffersByPub.set(env.to, existing);
+          while (
+            buffersByPub.size > 0 &&
+            (totalBufferBytes + approxBytes > maxTotalBufferBytes ||
+              (!buffersByPub.has(env.to) && buffersByPub.size >= maxBufferedKeys))
+          ) {
+            evictOne(state.ip);
           }
+          const entries = buffersByPub.get(env.to) ?? [];
+          entries.push({
+            envelope: env,
+            dedupKey,
+            approxBytes,
+            expiresAtMs: now + bufferTtlMs,
+            source: state.ip,
+          });
+          buffersByPub.set(env.to, entries);
+          totalBufferBytes += approxBytes;
         }
 
         const recipients = subscribersByPub.get(env.to);

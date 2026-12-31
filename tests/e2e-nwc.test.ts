@@ -5,14 +5,31 @@ import { computeStateBlockHash } from "../src/blake2b";
 import { NwcClient, NwcClientError } from "../src/client";
 import { generateX25519KeyPair, encryptEnvelope } from "../src/crypto";
 import { NanoRpcSigner } from "../src/nano-signer";
-import { tools } from "../src/nano-web";
+import { block, tools, wallet } from "../src/nano-web";
 import { NwcPolicyStore } from "../src/policy";
 import { createNwcRelay, type NwcRelayInstance } from "../src/relay";
 import { xnoToRaw } from "../src/types";
 import { NwcWalletHost } from "../src/wallet-host";
 
 const WALLET_SEED = "0000000000000000000000000000000000000000000000000000000000000042";
+const WALLET_ACCT = wallet.legacyAccounts(WALLET_SEED, 0, 0)[0];
 const RECIPIENT = "nano_1b5ggqf3bue5urkm3k6xh9a5iwz6jsqi5d8kd3br5h1gomrmbjofn4a7e11d";
+
+function makeSignedOpenBlock(balanceRaw: bigint) {
+  const b = block.receive(
+    {
+      walletBalanceRaw: "0",
+      toAddress: WALLET_ACCT.address,
+      representativeAddress: RECIPIENT,
+      frontier: "0".repeat(64),
+      transactionHash: "A".repeat(64),
+      amountRaw: balanceRaw.toString(),
+      work: "0000000000000001",
+    },
+    WALLET_ACCT.privateKey
+  );
+  return { block: b, hash: computeStateBlockHash(b)! };
+}
 
 let relay: NwcRelayInstance | null = null;
 let host: NwcWalletHost | null = null;
@@ -37,8 +54,10 @@ describe("NWC End-to-End (Relay + WalletHost + NanoRpcSigner + NwcClient)", () =
   it("handles encrypted pairing, real Ed25519 payments, concurrent budget enforcement, idempotency, and revocation", async () => {
     relay = await createNwcRelay({ host: "127.0.0.1", port: 0 });
 
-    // Stateful mock Nano RPC verifying real Ed25519 signatures on every send!
-    let frontier = "1".repeat(64);
+    // Stateful mock Nano RPC storing real signed blocks and verifying signatures!
+    const genesisOpen = makeSignedOpenBlock(xnoToRaw("1.0"));
+    const blocks = new Map<string, Record<string, unknown>>([[genesisOpen.hash, genesisOpen.block]]);
+    let frontier = genesisOpen.hash;
     let balance = xnoToRaw("1.0");
     let broadcastCount = 0;
 
@@ -48,6 +67,7 @@ describe("NWC End-to-End (Relay + WalletHost + NanoRpcSigner + NwcClient)", () =
       fetchImpl: async (_input, init): Promise<Response> => {
         const body = JSON.parse(String(init?.body ?? "{}")) as {
           action?: string;
+          hash?: string;
           block?: {
             type: "state";
             account: string;
@@ -69,6 +89,11 @@ describe("NWC End-to-End (Relay + WalletHost + NanoRpcSigner + NwcClient)", () =
             representative: RECIPIENT,
           });
         }
+        if (body.action === "block_info" && body.hash) {
+          const blk = blocks.get(body.hash.toUpperCase());
+          if (!blk) return Response.json({ error: "Block not found" });
+          return Response.json({ block_account: blk.account, contents: blk });
+        }
         if (body.action === "work_generate") {
           return Response.json({ work: "0123456789abcdef" });
         }
@@ -80,6 +105,7 @@ describe("NWC End-to-End (Relay + WalletHost + NanoRpcSigner + NwcClient)", () =
           expect(nextBal).toBeLessThan(balance);
           balance = nextBal;
           frontier = computeStateBlockHash(body.block)!;
+          blocks.set(frontier, body.block);
           broadcastCount++;
           await new Promise((r) => setTimeout(r, 15));
           return Response.json({ hash: frontier });
@@ -109,7 +135,6 @@ describe("NWC End-to-End (Relay + WalletHost + NanoRpcSigner + NwcClient)", () =
     client = new NwcClient({ pairingUri: paired.pairingUri, timeoutMs: 5000 });
     expect(JSON.stringify(client)).not.toContain(paired.pairingUri.split("secret=")[1].split("&")[0]);
 
-    // 1. get_info & get_balance
     const info = await client.getInfo();
     expect(info.address).toBe(signer.address);
     expect(info.budgetXno).toBe("0.02");
@@ -117,7 +142,6 @@ describe("NWC End-to-End (Relay + WalletHost + NanoRpcSigner + NwcClient)", () =
     const bal = await client.getBalance();
     expect(bal.balanceXno).toBe("1");
 
-    // 2. Concurrent budget storm: 4 simultaneous calls of 0.01 XNO on a 0.02 XNO budget -> EXACTLY 2 succeed!
     const results = await Promise.allSettled([
       client.pay({ to: RECIPIENT, amountXno: "0.01", idempotencyKey: "tx_1" }),
       client.pay({ to: RECIPIENT, amountXno: "0.01", idempotencyKey: "tx_2" }),
@@ -134,7 +158,6 @@ describe("NWC End-to-End (Relay + WalletHost + NanoRpcSigner + NwcClient)", () =
       expect(((f as PromiseRejectedResult).reason as NwcClientError).code).toBe("QUOTA_EXCEEDED");
     }
 
-    // 3. Idempotent replay of tx_1 returns original hash without charging budget or broadcasting again!
     const replay = await client.pay({
       to: RECIPIENT,
       amountXno: "0.01",
@@ -143,13 +166,11 @@ describe("NWC End-to-End (Relay + WalletHost + NanoRpcSigner + NwcClient)", () =
     expect(replay.idempotentReplay).toBe(true);
     expect(broadcastCount).toBe(2);
 
-    // 4. list_transactions & make_invoice
     const txs = await client.listTransactions(10);
     expect((txs.transactions as unknown[]).length).toBe(2);
     const inv = await client.makeInvoice({ amountXno: "0.005" });
     expect(String(inv.nanoUri)).toContain(`nano:${signer.address}`);
 
-    // 5. Revocation unsubscribes immediately on relay (revoked app cannot wake wallet)
     host.revokeConnection(paired.connection.connectionId);
     const revokedClient = new NwcClient({ pairingUri: paired.pairingUri, timeoutMs: 300 });
     try {
@@ -162,10 +183,9 @@ describe("NWC End-to-End (Relay + WalletHost + NanoRpcSigner + NwcClient)", () =
     ).toThrow(/revoked/i);
   });
 
-  it("enforces relay Host/Origin/URL guards, non-destructive buffering, and rejects empty methods", async () => {
+  it("blocks dishonest RPC balance lies, supports >35 pairings, and enforces relay guards", async () => {
     relay = await createNwcRelay({ host: "127.0.0.1", port: 0, bufferTtlMs: 5000 });
 
-    // Reject forged Host header on /health
     const badHealth = await new Promise<number>((resolve, reject) => {
       const req = http.request(
         {
@@ -181,7 +201,6 @@ describe("NWC End-to-End (Relay + WalletHost + NanoRpcSigner + NwcClient)", () =
     });
     expect(badHealth).toBe(403);
 
-    // Reject cross-origin CSWSH upgrade on loopback
     const badOriginStatus = await new Promise<number>((resolve) => {
       const ws = new WebSocket(relay!.url, { headers: { Origin: "https://evil.example.com" } });
       ws.on("unexpected-response", (_req, res) => {
@@ -192,28 +211,53 @@ describe("NWC End-to-End (Relay + WalletHost + NanoRpcSigner + NwcClient)", () =
     });
     expect(badOriginStatus).toBe(403);
 
-    // Reject explicit empty methods list in createConnection
-    const policy = new NwcPolicyStore();
-    const dummySigner = {
-      address: RECIPIENT,
-      getBalance: async () => ({
-        balanceRaw: "0",
-        receivableRaw: "0",
-        totalRaw: "0",
-        balanceXno: "0",
-        receivableXno: "0",
-        totalXno: "0",
-      }),
-      send: async () => {
-        throw new Error("Unused");
+    // Dishonest RPC reports tampered frontier block signature -> send() refuses to sign!
+    const realOpen = makeSignedOpenBlock(xnoToRaw("1.0"));
+    const lyingSigner = new NanoRpcSigner({
+      seed: WALLET_SEED,
+      rpcUrl: "https://mock-rpc.local",
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { action?: string };
+        if (body.action === "account_info") {
+          return Response.json({
+            frontier: realOpen.hash,
+            balance: xnoToRaw("0.01").toString(), // lying balance!
+            representative: RECIPIENT,
+          });
+        }
+        if (body.action === "block_info") {
+          return Response.json({
+            block_account: WALLET_ACCT.address,
+            contents: { ...realOpen.block, signature: "0".repeat(128) },
+          });
+        }
+        return Response.json({ error: "Unhandled" });
       },
-    };
-    host = new NwcWalletHost({ signer: dummySigner, policyStore: policy, defaultRelayUrl: relay.url });
+    });
+    await expect(lyingSigner.send({ to: RECIPIENT, amountRaw: xnoToRaw("0.01") })).rejects.toThrow(
+      /verification/i
+    );
+
+    // >35 pairings on one WalletHost + relay all subscribe cleanly!
+    const policy = new NwcPolicyStore();
+    host = new NwcWalletHost({ signer: lyingSigner, policyStore: policy, defaultRelayUrl: relay.url });
     expect(() =>
       host!.createConnection({ methods: [], maxPerTxXno: "0.01", budgetXno: "0.02" })
     ).toThrow(/method/i);
+    expect(() =>
+      host!.createConnection({ allowedRecipients: [], maxPerTxXno: "0.01", budgetXno: "0.02" })
+    ).toThrow(/allowedRecipients/i);
 
-    // Send envelope before recipient subscribes; verify TWO separate sockets both receive buffered message!
+    host.start();
+    const lastPaired = Array.from({ length: 38 }, (_, i) =>
+      host!.createConnection({ name: `Bot ${i}`, maxPerTxXno: "0.01", budgetXno: "0.02" })
+    )[37];
+    await new Promise((r) => setTimeout(r, 80));
+    client = new NwcClient({ pairingUri: lastPaired.pairingUri, timeoutMs: 3000 });
+    const info = await client.getInfo();
+    expect(info.address).toBe(lyingSigner.address);
+
+    // Non-destructive buffering check
     const sender = generateX25519KeyPair();
     const receiver = generateX25519KeyPair();
     const env = encryptEnvelope({
@@ -249,9 +293,9 @@ describe("NWC End-to-End (Relay + WalletHost + NanoRpcSigner + NwcClient)", () =
     expect(await readOne()).toBe("buf_msg_12345678");
   });
 
-  it("recovers from 'Old block' via block_info and holds reservation on ambiguous broadcast", async () => {
-    const frontier = "2".repeat(64);
-    const balance = xnoToRaw("1.0");
+  it("recovers from 'Old block' via verified block_info and holds reservation on ambiguous broadcast", async () => {
+    const genesisOpen = makeSignedOpenBlock(xnoToRaw("1.0"));
+    const blocks = new Map<string, Record<string, unknown>>([[genesisOpen.hash, genesisOpen.block]]);
     let mode: "old_confirmed" | "ambiguous" | "fork" = "old_confirmed";
     let lastHash = "";
 
@@ -274,7 +318,11 @@ describe("NWC End-to-End (Relay + WalletHost + NanoRpcSigner + NwcClient)", () =
           };
         };
         if (body.action === "account_info") {
-          return Response.json({ frontier, balance: balance.toString(), representative: RECIPIENT });
+          return Response.json({
+            frontier: genesisOpen.hash,
+            balance: xnoToRaw("1.0").toString(),
+            representative: RECIPIENT,
+          });
         }
         if (body.action === "work_generate") {
           return Response.json({ work: "0123456789abcdef" });
@@ -282,6 +330,7 @@ describe("NWC End-to-End (Relay + WalletHost + NanoRpcSigner + NwcClient)", () =
         if (body.action === "process" && body.block) {
           lastHash = computeStateBlockHash(body.block)!;
           if (mode === "old_confirmed") {
+            blocks.set(lastHash, body.block);
             return Response.json({ error: "Old block" });
           }
           if (mode === "fork") {
@@ -289,27 +338,24 @@ describe("NWC End-to-End (Relay + WalletHost + NanoRpcSigner + NwcClient)", () =
           }
           throw new Error("socket hang up");
         }
-        if (body.action === "block_info") {
-          if (mode === "old_confirmed" && body.hash === lastHash) {
-            return Response.json({ block_account: signer.address });
-          }
-          return Response.json({ error: "Block not found" });
+        if (body.action === "block_info" && body.hash) {
+          const blk = blocks.get(body.hash.toUpperCase());
+          if (!blk) return Response.json({ error: "Block not found" });
+          return Response.json({ block_account: blk.account, contents: blk });
         }
         return Response.json({ error: "Unhandled" });
       },
     });
 
-    // When RPC returns "Old block" after failover, block_info confirms it landed -> returns exact hash!
     const ok = await signer.send({ to: RECIPIENT, amountRaw: xnoToRaw("0.01") });
     expect(ok.hash).toBe(lastHash);
 
-    // When process drops and block_info doesn't see it yet -> throws AmbiguousBroadcastError
+    blocks.delete(lastHash);
     mode = "ambiguous";
     await expect(signer.send({ to: RECIPIENT, amountRaw: xnoToRaw("0.01") })).rejects.toThrow(
       /ambiguous/i
     );
 
-    // When process returns "Fork" and block_info hasn't propagated -> STILL AmbiguousBroadcastError
     mode = "fork";
     await expect(signer.send({ to: RECIPIENT, amountRaw: xnoToRaw("0.01") })).rejects.toThrow(
       /ambiguous/i

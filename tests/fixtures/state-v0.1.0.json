@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "connections": [
+    {
+      "connectionId": "nwc_b7cca49104a44dcd",
+      "name": "old bot",
+      "walletPubHex": "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13",
+      "walletPrivHex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "clientPubHex": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20",
+      "relayUrl": "ws://127.0.0.1:4040/",
+      "methods": [
+        "get_info",
+        "pay"
+      ],
+      "maxPerTxRaw": "10000000000000000000000000000",
+      "budgetRaw": "50000000000000000000000000000",
+      "budgetPeriod": "day",
+      "allowedRecipients": [
+        "nano_1b5ggqf3bue5urkm3k6xh9a5iwz6jsqi5d8kd3br5h1gomrmbjofn4a7e11d"
+      ],
+      "revoked": false,
+      "createdAt": 1750000000,
+      "spends": [
+        {
+          "id": "res_c6ed5f9cda7b4199",
+          "ts": 1750000000,
+          "to": "nano_1b5ggqf3bue5urkm3k6xh9a5iwz6jsqi5d8kd3br5h1gomrmbjofn4a7e11d",
+          "amountRaw": "10000000000000000000000000000",
+          "status": "committed",
+          "idempotencyKey": "order_1",
+          "hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "id": "res_05d976f5471c4485",
+          "ts": 1750000000,
+          "to": "nano_1b5ggqf3bue5urkm3k6xh9a5iwz6jsqi5d8kd3br5h1gomrmbjofn4a7e11d",
+          "amountRaw": "10000000000000000000000000000",
+          "status": "pending",
+          "idempotencyKey": "order_2"
+        }
+      ],
+      "spentBuckets": [],
+      "spentTotalRaw": "0",
+      "seenIds": [
+        {
+          "id": "req_old_00000001",
+          "ts": 1750000000
+        }
+      ]
+    },
+    {
+      "connectionId": "nwc_d097bdfe1e16415e",
+      "walletPubHex": "7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14",
+      "walletPrivHex": "3333333333333333333333333333333333333333333333333333333333333333",
+      "clientPubHex": "ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6b",
+      "relayUrl": "ws://127.0.0.1:4040/",
+      "methods": [
+        "get_info",
+        "pay"
+      ],
+      "maxPerTxRaw": "10000000000000000000000000000",
+      "budgetRaw": "50000000000000000000000000000",
+      "budgetPeriod": "day",
+      "revoked": true,
+      "createdAt": 1750000000,
+      "spends": [],
+      "spentBuckets": [],
+      "spentTotalRaw": "0",
+      "seenIds": []
+    }
+  ]
+}
